@@ -65,6 +65,13 @@ impl Workspace {
                             && cx.has_global::<crate::explorer::PendingDragOut>()
                             && !cx.has_global::<crate::touch_hold::TouchPress>()
                         {
+                            // Esc with Ctrl held is Start's key, so it comes as this: the drag is
+                            // cancelled, as Esc alone does.
+                            if shell.escape_pressed() {
+                                crate::explorer::stop_drag(window, cx);
+                                window.refresh();
+                                return;
+                            }
                             log::info!(
                                 "press lost mid-drag: the files go to Windows drag and drop"
                             );

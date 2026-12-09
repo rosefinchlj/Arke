@@ -44,7 +44,12 @@ pub(super) fn keep_running(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyE
     card(
         Icon::Power,
         t!("settings.keep_running"),
-        Some(t!("settings.keep_running_desc")),
+        // Said before it happens, while it would (#34).
+        Some(if p.s.open_folders_in_arke {
+            t!("settings.keep_running_takeover")
+        } else {
+            t!("settings.keep_running_desc")
+        }),
         switch("keep-running", p.s.keep_running, |st| {
             st.keep_running = !st.keep_running;
             // Taking over Explorer only works while Arke stays in the background.
@@ -139,14 +144,20 @@ pub(super) fn win_e(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement 
     unless_portable(sub_row_with(
         t!("settings.win_e"),
         Some(t!("settings.win_e_desc")),
-        switch("win-e", p.s.win_e_opens_arke, |st| {
-            st.win_e_opens_arke = !st.win_e_opens_arke;
-            // Only means something while Arke opens folders.
-            if st.win_e_opens_arke {
-                st.open_folders_in_arke = true;
-                st.keep_running = true;
-            }
-        }),
+        // Off while Arke doesn't open folders, whatever was chosen before: it does nothing then
+        // (#34). The choice is kept for when folders open in Arke again.
+        switch(
+            "win-e",
+            p.s.win_e_opens_arke && p.s.open_folders_in_arke,
+            |st| {
+                st.win_e_opens_arke = !(st.win_e_opens_arke && st.open_folders_in_arke);
+                // Only means something while Arke opens folders.
+                if st.win_e_opens_arke {
+                    st.open_folders_in_arke = true;
+                    st.keep_running = true;
+                }
+            },
+        ),
     ))
 }
 

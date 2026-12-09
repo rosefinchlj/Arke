@@ -211,6 +211,7 @@ impl Explorer {
                 sort: self.list_sort(),
                 show_hidden: self.display.show_hidden,
                 watch: true,
+                follow_shortcut: !self.shortcut_targets.iter().any(|t| same_folder(t, &path)),
             },
         );
         self.retry_token += 1;

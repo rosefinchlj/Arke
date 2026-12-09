@@ -43,11 +43,19 @@ pub(crate) fn enter(cx: &mut App) {
     log::info!("no window open: freed caches, lowered memory priority, EcoQoS on");
 }
 
-/// A window opens: back to normal priority. Caches refill as the window asks for them.
+/// [`enter`], if no window is open: a request that left background mode opened none.
+pub(crate) fn enter_without_window(cx: &mut App) {
+    if cx.windows().is_empty() {
+        enter(cx);
+    }
+}
+
+/// A window is asked for or opens: back to normal priority. Caches refill as the window asks for
+/// them. Any thread.
 pub(crate) fn leave() {
     if RESIDENT.swap(false, Ordering::AcqRel) {
         crate::platform::sys::set_background_priority(false);
-        log::info!("window open: normal priority");
+        log::info!("window wanted: normal priority");
     }
 }
 

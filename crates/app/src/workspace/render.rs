@@ -180,8 +180,11 @@ impl Render for Workspace {
                 this.page_key(window, cx, |e, window, cx| e.focus_path_bar(a, window, cx));
             }))
             .on_action(cx.listener(|this, a: &crate::explorer::GoUp, window, cx| {
-                // The page steps aside; from a drive's root Up would open Home again, which is
-                // what the key was pressed on.
+                // Nothing is above Home (#878); its Up button is disabled too.
+                if this.home_open() {
+                    return;
+                }
+                // Another page steps aside; from a drive's root Up would open Home over it.
                 this.page_key(window, cx, |e, window, cx| {
                     if !e.at_drive_root() {
                         e.go_up(a, window, cx);
@@ -283,6 +286,7 @@ impl Render for Workspace {
             .children(self.render_welcome_tip(cx))
             .children(update_page::update_notice(cx))
             .children(self.render_updated_notice(cx))
+            .children(self.render_recycle_ask())
             .children(self.dialogs.net())
             .children(self.dialogs.archive_password())
             .children(self.saved.panel())
@@ -643,6 +647,7 @@ impl Workspace {
         let mut end = vec![
             div()
                 .id("strip-new-tab")
+                .debug_selector(|| "strip-new-tab".to_owned())
                 .a11y_button(t!("sidebar.new_tab"))
                 .aria_keyshortcuts("Ctrl+T")
                 .size(theme::h_ctl())

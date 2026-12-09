@@ -129,7 +129,28 @@ fn alt_tab_mid_drag_hands_the_files_to_windows(cx: &mut TestAppContext) {
     assert!(shell.dragged_out.lock().is_empty(), "no drag yet");
     cx.update(|_, cx| assert!(!cx.has_active_drag()));
 
-    // Alt+Tab mid-drag.
+    // Esc with Ctrl held: Windows opens Start, which takes the mouse the same way. The drag is
+    // cancelled, as with Esc alone.
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        start + point(px(30.), px(4.)),
+        Some(MouseButton::Left),
+        Modifiers::control(),
+    );
+    cx.run_until_parked();
+    wait_for_drag_image(cx);
+    shell
+        .escape
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    cx.simulate_event(lost.clone());
+    cx.run_until_parked();
+    assert!(shell.dragged_out.lock().is_empty(), "cancelled");
+    cx.update(|_, cx| assert!(!cx.has_active_drag()));
+
+    // Alt+Tab mid-drag; an Esc from before it doesn't count.
+    shell
+        .escape
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(
         start + point(px(30.), px(4.)),

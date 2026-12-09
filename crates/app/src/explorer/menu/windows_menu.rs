@@ -1,6 +1,7 @@
 //! The Windows menu under "Show more options": asked for from the menu host as the menu opens,
 //! put in place when it comes, its commands pinned to the top, and its items run.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -373,6 +374,7 @@ impl Explorer {
         spawn_thread("more-options", move || {
             let started = Instant::now();
             let result = shell.shell_menu(&paths, background, extended);
+            let brought = result.as_ref().ok().map(|whole| brought(&whole.entries));
             // What is blocked for File Explorer stays out here too (#731).
             let result = result.map(|mut whole| {
                 let blocked = shell.blocked_shell_extensions();
@@ -397,6 +399,16 @@ impl Explorer {
                 request,
                 result,
             }));
+            // The menu is on its way to the window: what comes now never holds it up.
+            if let Some(brought) = brought {
+                read_left_out(
+                    &shell,
+                    &tx,
+                    (&paths, background, extended),
+                    request,
+                    brought,
+                );
+            }
         });
     }
 
@@ -432,10 +444,12 @@ impl Explorer {
                 menu.left_filling.clone_from(&filling);
                 menu.shell_session = Some(shell_menu.session);
                 menu.whole_partial = shell_menu.partial;
-                let entries: Vec<MenuEntry> = without_duplicates(shell_menu.entries, &menu.entries)
-                    .into_iter()
-                    .map(|e| MenuEntry::from_shell_in(e, &[], None))
-                    .collect();
+                let pinned = &SettingsStore::global(cx).read(cx).settings.menu_pinned;
+                let entries: Vec<MenuEntry> =
+                    without_duplicates(shell_menu.entries, &menu.entries, pinned)
+                        .into_iter()
+                        .map(|e| MenuEntry::from_shell_in(e, &[], None))
+                        .collect();
                 if entries.is_empty() {
                     vec![placeholder(t!("menu.no_more_options"))]
                 } else if hint {
@@ -567,11 +581,13 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Runs a Windows menu item on a background STA thread; some commands open windows.
+    /// Runs a Windows menu item on a background STA thread; some commands open windows. Then
+    /// releases the menu's `others`.
     pub(super) fn invoke_shell_menu(
         &self,
         session: u64,
         id: u32,
+        others: Vec<u64>,
         position: Point<Pixels>,
         window: &Window,
     ) {
@@ -590,6 +606,9 @@ impl Explorer {
                     error = e
                 )
                 .into_owned())));
+            }
+            for other in others {
+                shell.release_shell_menu(other);
             }
         });
     }
@@ -639,31 +658,186 @@ fn remember_rows(kind: &'static str, count: usize, cx: &mut Context<Explorer>) {
     });
 }
 
-/// Windows menu items that only File Explorer itself may run: from any other program Windows
-/// answers "access denied" (#344). Files hides them too.
-const EXPLORER_ONLY_VERBS: &[&str] = &["pintostartscreen", "unpinfromstartscreen"];
+/// Windows menu items that are of no use outside File Explorer. Pinning to Start only works from
+/// there: to any other program Windows answers "access denied" (#344), and Files hides it too. A
+/// file's "Add to Favorites" adds it to File Explorer's Home, so in Arke, which has favorites of
+/// its own, it looked as if nothing happened (#666).
+const EXPLORER_ONLY_VERBS: &[&str] = &["pintostartscreen", "unpinfromstartscreen", "pintohomefile"];
+
+/// Windows' submenus Arke's menu may have its own of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsOwn {
+    /// "New" in a folder's empty space (#702, #735).
+    New,
+    /// "Open with" (#821).
+    OpenWith,
+}
+
+/// What Windows calls those submenus, in its own language, learned as they are read in full: one
+/// still filling, or left to fill after the menu because it is slow, comes without the rows that
+/// tell what it is.
+static WINDOWS_OWN: parking_lot::Mutex<Vec<(WindowsOwn, String)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+impl WindowsOwn {
+    /// Which one the submenu `label` with `children` is: by the verb of a row only it has
+    /// (`NewFolder`, `openas`), or while it has no rows yet by its name, the one learned or
+    /// Arke's own word (Windows' too when both speak the same language).
+    fn of(label: &str, children: &[ShellMenuEntry]) -> Option<Self> {
+        let by_verb = children.iter().find_map(|c| match c {
+            ShellMenuEntry::Item {
+                verb: Some(verb), ..
+            } if verb.eq_ignore_ascii_case("NewFolder") => Some(Self::New),
+            ShellMenuEntry::Item {
+                verb: Some(verb), ..
+            } if verb.eq_ignore_ascii_case("openas") => Some(Self::OpenWith),
+            _ => None,
+        });
+        let mut learned = WINDOWS_OWN.lock();
+        if let Some(own) = by_verb {
+            if !learned.iter().any(|(o, l)| *o == own && l == label) {
+                learned.push((own, label.to_owned()));
+            }
+            return Some(own);
+        }
+        if !children.is_empty() {
+            return None;
+        }
+        let known = learned
+            .iter()
+            .find(|(_, l)| same_label(l, label))
+            .map(|(own, _)| *own);
+        drop(learned);
+        known.or_else(|| {
+            if same_label(&t!("menu.new"), label) {
+                Some(Self::New)
+            } else if same_label(&t!("menu.open_with_menu"), label) {
+                Some(Self::OpenWith)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The key of Arke's own submenu.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::OpenWith => super::open_with::OPEN_WITH,
+        }
+    }
+}
+
+/// Whether Windows' submenu `label` with `children` is one Arke's menu (`ours`) has its own of.
+/// One the user pinned, or pinned a row of, stays: the pinned row comes from it.
+pub(super) fn is_duplicate_submenu(
+    label: &str,
+    children: &[ShellMenuEntry],
+    ours: &[MenuEntry],
+    pinned: &[String],
+) -> bool {
+    let Some(own) = WindowsOwn::of(label, children) else {
+        return false;
+    };
+    let key = pin_key(&[label]);
+    let below = format!("{key} › ");
+    has_submenu(ours, own.key()) && !pinned.iter().any(|p| *p == key || p.starts_with(&below))
+}
+
+/// Whether Arke's menu has its own submenu `name`.
+fn has_submenu(ours: &[MenuEntry], name: &str) -> bool {
+    ours.iter().any(|e| {
+        matches!(
+            e,
+            MenuEntry::Submenu { key: Some(key), shell: false, .. } if *key == name
+        )
+    })
+}
+
+/// Whether `verb` is a packaged app's command (its class id, `{...}`).
+fn is_class_id(verb: Option<&str>) -> bool {
+    verb.is_some_and(|v| v.len() == 38 && v.starts_with('{') && v.ends_with('}'))
+}
 
 /// Drops items from "Show more options" that Arke's menu already has (open, cut, copy, delete,
 /// ...), matched by standard Windows verbs like Files does, and the ones only File Explorer may
-/// run. Only the top level is filtered. Windows' own "New" submenu stays: Arke's "New" can't make
-/// every type Windows' can (a program's handler, a packaged app's type). Windows' "Open with"
-/// goes where Arke's menu has its own "Open with" submenu (#821): the submenu that holds
-/// "Choose another app" (`openas`), and the lone "Open with..." Windows shows for a type no app
-/// opens.
-fn without_duplicates(shell: Vec<ShellMenuEntry>, ours: &[MenuEntry]) -> Vec<ShellMenuEntry> {
-    use MenuCommand as C;
-    let open_with = ours.iter().any(|e| {
-        matches!(
-            e,
-            MenuEntry::Submenu {
-                key: Some(super::open_with::OPEN_WITH),
-                ..
-            }
-        )
-    });
-    let is_open_as = |verb: &str| open_with && verb.eq_ignore_ascii_case("openas");
-    let verbs: Vec<&str> = ours
+/// run. Only the top level is filtered. Windows' "New" and "Open with" go where Arke's menu has
+/// its own (`is_duplicate_submenu`), and so does the lone "Open with..." Windows shows for a type
+/// no app opens. A program that adds the same row twice, once the classic way and once as a
+/// packaged command (Bandizip's "New folder"), keeps the classic one (#941).
+fn without_duplicates(
+    shell: Vec<ShellMenuEntry>,
+    ours: &[MenuEntry],
+    pinned: &[String],
+) -> Vec<ShellMenuEntry> {
+    let verbs = covered_verbs(ours);
+    let classic: Vec<String> = shell
         .iter()
+        .filter_map(|e| match e {
+            ShellMenuEntry::Item {
+                label,
+                verb,
+                enabled: true,
+                ..
+            } if !is_class_id(verb.as_deref()) => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    let kept = shell
+        .into_iter()
+        .filter(|e| match e {
+            ShellMenuEntry::Item {
+                verb: Some(verb),
+                label,
+                ..
+            } => {
+                let covered = verbs.iter().any(|v| v.eq_ignore_ascii_case(verb));
+                let twice = is_class_id(Some(verb)) && classic.iter().any(|l| same_label(l, label));
+                !covered && !twice
+            }
+            ShellMenuEntry::Submenu {
+                label, children, ..
+            } => {
+                !is_duplicate_submenu(label, children, ours, pinned)
+                    && !repeats_rows(label, children, &classic, pinned)
+            }
+            _ => true,
+        })
+        .collect();
+    crate::shell::tidy_separators(kept)
+}
+
+/// Whether a submenu only repeats rows that are beside it, as Bandizip adds its commands both ways
+/// (#941): then the rows are enough. Not when something in it is pinned, which is read from it.
+fn repeats_rows(
+    label: &str,
+    children: &[ShellMenuEntry],
+    rows: &[String],
+    pinned: &[String],
+) -> bool {
+    let mut items = 0;
+    let repeated = children.iter().all(|child| match child {
+        ShellMenuEntry::Item { label, .. } => {
+            items += 1;
+            rows.iter().any(|row| same_label(row, label))
+        }
+        ShellMenuEntry::Submenu { .. } => false,
+        ShellMenuEntry::Separator => true,
+    });
+    let inside = pin_key(&[label, ""]);
+    repeated && items > 0 && !pinned.iter().any(|key| key.starts_with(inside.as_str()))
+}
+
+/// The canonical verbs of Windows' rows Arke's menu (`ours`) has its own of, and of the ones only
+/// File Explorer may run.
+fn covered_verbs(ours: &[MenuEntry]) -> Vec<&'static str> {
+    use MenuCommand as C;
+    let open_with: &[&str] = if has_submenu(ours, super::open_with::OPEN_WITH) {
+        &["openas"]
+    } else {
+        &[]
+    };
+    ours.iter()
         // The icon button row holds Arke commands too.
         .flat_map(|e| match e {
             MenuEntry::Item(i) => vec![i.command],
@@ -685,22 +859,10 @@ fn without_duplicates(shell: Vec<ShellMenuEntry>, ours: &[MenuEntry]) -> Vec<She
             C::OpenTerminal => &[WINDOWS_TERMINAL][..],
             _ => &[][..],
         })
+        .chain(open_with)
+        .chain(EXPLORER_ONLY_VERBS)
         .copied()
-        .chain(EXPLORER_ONLY_VERBS.iter().copied())
-        .collect();
-    let kept = shell
-        .into_iter()
-        .filter(|e| match e {
-            ShellMenuEntry::Item {
-                verb: Some(verb), ..
-            } => !verbs.iter().any(|v| v.eq_ignore_ascii_case(verb)) && !is_open_as(verb),
-            ShellMenuEntry::Submenu { children, .. } => !children.iter().any(
-                |c| matches!(c, ShellMenuEntry::Item { verb: Some(verb), .. } if is_open_as(verb)),
-            ),
-            _ => true,
-        })
-        .collect();
-    crate::shell::tidy_separators(kept)
+        .collect()
 }
 
 /// The Windows menu without what is blocked for File Explorer (`Shell Extensions\Blocked`,
@@ -775,8 +937,9 @@ fn has_verb_in(entries: &[MenuEntry], verb: &str) -> bool {
 
 impl ContextMenu {
     /// Puts the packaged apps' commands read on their own (#809) under "More options", once the
-    /// whole Windows menu is there: the ones it didn't bring (by class id, or a submenu by its
-    /// name), after its rows and before the line about pins.
+    /// whole Windows menu is there: the ones it didn't bring (by class id or name, a submenu by
+    /// its name) and Arke's menu hasn't its own of (Open in Terminal, #702), after its rows and
+    /// before the line about pins.
     pub(super) fn add_packaged(&mut self) {
         self.put_packaged();
         self.refresh_inline();
@@ -787,6 +950,7 @@ impl ContextMenu {
             return;
         }
         let hint = self.pin_hint;
+        let covered = covered_verbs(&self.entries);
         let Some(children) = shell_rows_mut(
             self.expanded,
             self.shell_slot,
@@ -799,10 +963,20 @@ impl ContextMenu {
         for (_, rows) in self.packaged.drain(..) {
             for row in rows {
                 let there = match &row {
-                    MenuEntry::Item(item) => item
-                        .verb
-                        .as_deref()
-                        .is_some_and(|verb| has_verb_in(children, verb)),
+                    MenuEntry::Item(item) => {
+                        item.verb.as_deref().is_some_and(|verb| {
+                            covered.iter().any(|v| v.eq_ignore_ascii_case(verb))
+                                || has_verb_in(children, verb)
+                        }) || children.iter().any(|c| match c {
+                            // The classic row of the same program (#941).
+                            MenuEntry::Item(i) => {
+                                i.enabled
+                                    && !is_class_id(i.verb.as_deref())
+                                    && same_label(&i.label, &item.label)
+                            }
+                            _ => false,
+                        })
+                    }
                     MenuEntry::Submenu { label, .. } => children.iter().any(|c| match c {
                         MenuEntry::Submenu { label: l, .. } => same_label(l, label),
                         _ => false,
@@ -852,9 +1026,18 @@ impl Explorer {
                 return;
             };
             let blocked = shell.blocked_shell_extensions();
-            // Only those registered for this kind of item itself: the ones for every file (`*`)
-            // come with the classic menu, and reading them again would only cost time.
-            for clsid in shell.packaged_commands_of_type(&kind) {
+            // Only those registered for this kind of item itself: most for every file (`*`) come
+            // with the classic menu, and the rest are read once it is in (`read_left_out`), or
+            // here when an earlier menu showed they are left out.
+            let mut commands = shell.packaged_commands_of_type(&kind);
+            let left_out = EVERY_FILE.lock().left_out.clone();
+            if !left_out.is_empty() {
+                let more = shell.packaged_commands(&kind).into_iter();
+                let more = more.filter(|c| left_out.contains(&c.to_ascii_lowercase()));
+                let more: Vec<String> = more.filter(|c| !commands.contains(c)).collect();
+                commands.extend(more);
+            }
+            for clsid in commands {
                 if is_blocked(&clsid, &blocked) {
                     continue;
                 }
@@ -870,6 +1053,99 @@ impl Explorer {
                     }));
                 });
             }
+        });
+    }
+}
+
+/// What a whole Windows menu brought: the class ids of its packaged commands, lowercased, and the
+/// names of its other rows (a packaged submenu has no class id there, and some programs add a
+/// classic row beside their packaged one).
+type Brought = (BTreeSet<String>, Vec<String>);
+
+fn brought(entries: &[ShellMenuEntry]) -> Brought {
+    let mut out = Brought::default();
+    for entry in entries {
+        match entry {
+            ShellMenuEntry::Item { verb, .. } if is_class_id(verb.as_deref()) => {
+                out.0.extend(verb.as_deref().map(str::to_ascii_lowercase));
+            }
+            ShellMenuEntry::Item { label, .. } | ShellMenuEntry::Submenu { label, .. } => {
+                out.1.push(label.clone());
+            }
+            ShellMenuEntry::Separator => {}
+        }
+    }
+    out
+}
+
+/// What the menus so far showed of the packaged commands for every file (`*`): class ids,
+/// lowercased.
+struct EveryFile {
+    /// The classic menu brings them. One missing from a later menu is hidden for its items, and
+    /// isn't read on its own to find out.
+    classic: BTreeSet<String>,
+    /// The classic menu leaves them out: read beside it from then on, so the menu doesn't grow
+    /// after it is in.
+    left_out: BTreeSet<String>,
+}
+
+static EVERY_FILE: parking_lot::Mutex<EveryFile> = parking_lot::Mutex::new(EveryFile {
+    classic: BTreeSet::new(),
+    left_out: BTreeSet::new(),
+});
+
+/// The packaged apps' commands registered for every file (`*`) that the whole menu, `brought`,
+/// came without: most are in it, but it leaves out some, as Bitdefender's "Scan" (#809). Each is
+/// read on its own, as [`Explorer::request_packaged`] does with those for the item's own type.
+/// Background thread.
+fn read_left_out(
+    shell: &Arc<dyn crate::shell::Shell>,
+    tx: &flume::Sender<AppEvent>,
+    (paths, background, extended): (&[PathBuf], bool, bool),
+    request: u64,
+    (classes, names): Brought,
+) {
+    let Some(kind) = shell.shell_menu_kind(paths, background) else {
+        return;
+    };
+    let own = shell.packaged_commands_of_type(&kind);
+    let blocked = shell.blocked_shell_extensions();
+    let mut commands = shell.packaged_commands(&kind);
+    commands.retain(|c| !own.contains(c) && !is_blocked(c, &blocked));
+    {
+        let mut known = EVERY_FILE.lock();
+        known.classic.extend(classes);
+        commands.retain(|c| {
+            let c = c.to_ascii_lowercase();
+            !known.classic.contains(&c) && !known.left_out.contains(&c)
+        });
+        drop(known);
+    }
+    let names: Arc<[String]> = names.into();
+    for clsid in commands {
+        let (shell, tx, paths) = (Arc::clone(shell), tx.clone(), paths.to_vec());
+        let names = Arc::clone(&names);
+        spawn_thread("menu-packaged-one", move || {
+            let handler = MenuHandler::command(&clsid);
+            let result = shell.shell_menu_handler(&paths, background, extended, &handler, request);
+            // Shown for these items: whether the whole menu has it by another row is known now.
+            if let Ok((part, _)) = &result
+                && let [ShellMenuEntry::Item { label, .. } | ShellMenuEntry::Submenu { label, .. }] =
+                    part.entries.as_slice()
+            {
+                let mut known = EVERY_FILE.lock();
+                let list = if names.iter().any(|n| same_label(n, label)) {
+                    &mut known.classic
+                } else {
+                    &mut known.left_out
+                };
+                list.insert(clsid.to_ascii_lowercase());
+            }
+            let _ = tx.send(AppEvent::ShellMenu(ShellMenuEvent::Packaged {
+                request,
+                clsid,
+                result,
+            }));
         });
     }
 }
@@ -1063,7 +1339,7 @@ mod duplicate_tests {
             ),
             ShellMenuEntry::Separator,
             shell_submenu("Give access to", vec![shell_item("Specific people…", None)]),
-            shell_submenu("Nouveau", Vec::new()),
+            shell_submenu("Nouveau", vec![shell_item("Dossier", Some("NewFolder"))]),
             shell_item("Scan with Defender", None),
         ]
     }
@@ -1076,9 +1352,8 @@ mod duplicate_tests {
             item("Open with…".to_owned(), None, C::ChooseApp),
             arke_new(),
         ];
-        // Windows' "Open with" and "New" stay: Arke's "New" can't make every type, and Windows'
-        // "Open with" goes only beside Arke's "Open with" submenu (#821, below).
-        let kept = without_duplicates(windows_menu(), &ours);
+        // Windows' "Open with" goes only beside Arke's "Open with" submenu (#821, below).
+        let kept = without_duplicates(windows_menu(), &ours, &[]);
         assert_eq!(
             labels(&kept),
             [
@@ -1086,10 +1361,89 @@ mod duplicate_tests {
                 "Open with",
                 "—",
                 "Give access to",
-                "Nouveau",
                 "Scan with Defender"
             ]
         );
+        // A row of Windows' "New" pinned to the top comes from there, so "New" stays.
+        let pinned = ["Nouveau › Dossier".to_owned()];
+        let kept = without_duplicates(windows_menu(), &ours, &pinned);
+        assert!(labels(&kept).contains(&"Nouveau"));
+    }
+
+    /// Windows' "New" was slow once, so it comes empty and is filled after the menu (#941's log):
+    /// known by the name learned from a full read, or by Arke's own word. Another program's
+    /// empty submenu stays.
+    #[test]
+    fn a_new_still_filling_goes_too() {
+        let ours = [arke_new()];
+        let empty = || {
+            vec![
+                shell_submenu("Nuevo", Vec::new()),
+                shell_submenu(&t!("menu.new"), Vec::new()),
+                shell_submenu("Tools", Vec::new()),
+            ]
+        };
+        let kept = without_duplicates(empty(), &ours, &[]);
+        assert_eq!(labels(&kept), ["Nuevo", "Tools"]);
+        let full = vec![shell_submenu(
+            "Nuevo",
+            vec![shell_item("Carpeta", Some("NewFolder"))],
+        )];
+        assert!(without_duplicates(full, &ours, &[]).is_empty());
+        let kept = without_duplicates(empty(), &ours, &[]);
+        assert_eq!(labels(&kept), ["Tools"]);
+    }
+
+    /// Bandizip adds "New folder" both ways (#941): once is enough. Two packaged commands with
+    /// one name are two programs' and stay.
+    #[test]
+    fn a_row_added_both_ways_shows_once() {
+        let packaged = "{11111111-2222-3333-4444-555555555555}";
+        let other = "{11111111-2222-3333-4444-666666666666}";
+        let menu = vec![
+            shell_item("New folder", Some(packaged)),
+            shell_item("Scan", Some(packaged)),
+            shell_item("Scan", Some(other)),
+            shell_item("New Folder", None),
+        ];
+        let kept = without_duplicates(menu, &[], &[]);
+        assert_eq!(labels(&kept), ["Scan", "Scan", "New Folder"]);
+    }
+
+    /// File Explorer's own favorites and Start menu aren't offered (#344, #666); a folder's "Pin
+    /// to Quick access" is.
+    #[test]
+    fn what_only_explorer_shows_goes() {
+        let menu = vec![
+            shell_item("Pin to Start", Some("pintostartscreen")),
+            shell_item("Add to Favorites", Some("pintohomefile")),
+            shell_item("Pin to Quick access", Some("pintohome")),
+        ];
+        let kept = without_duplicates(menu, &[], &[]);
+        assert_eq!(labels(&kept), ["Pin to Quick access"]);
+    }
+
+    /// Bandizip's commands as rows and in its submenu too (#941): the rows are enough. A submenu
+    /// with more than the rows have, or with a pinned row in it, stays.
+    #[test]
+    fn a_submenu_that_only_repeats_rows_goes() {
+        let menu = |more: &[&str]| {
+            let names = ["Extract here", "Extract to…"];
+            let inside = names.iter().chain(more);
+            let mut menu: Vec<_> = names.iter().map(|name| shell_item(name, None)).collect();
+            menu.push(shell_submenu(
+                "Bandizip",
+                inside.map(|name| shell_item(name, None)).collect(),
+            ));
+            menu
+        };
+        let rows = ["Extract here", "Extract to…"];
+        assert_eq!(labels(&without_duplicates(menu(&[]), &[], &[])), rows);
+        let kept = without_duplicates(menu(&["Test archive"]), &[], &[]);
+        assert!(labels(&kept).contains(&"Bandizip"));
+        let pinned = ["Bandizip › Extract here".to_owned()];
+        let kept = without_duplicates(menu(&[]), &[], &pinned);
+        assert!(labels(&kept).contains(&"Bandizip"));
     }
 
     #[test]
@@ -1101,7 +1455,7 @@ mod duplicate_tests {
         ];
         // A file's menu with Arke's "Open with" submenu (#821): Windows' submenu and its lone
         // "Open with..." go; a submenu without "Choose another app" stays.
-        let kept = without_duplicates(windows_menu(), &ours);
+        let kept = without_duplicates(windows_menu(), &ours, &[]);
         assert_eq!(
             labels(&kept),
             ["Give access to", "Nouveau", "Scan with Defender"]
@@ -1112,7 +1466,7 @@ mod duplicate_tests {
     fn rows_arke_hasnt_stay() {
         // A file's menu: no "New" of Arke's, so Windows' stays whatever it is called; Open in
         // Terminal and Open with hidden in Settings, so Windows' stay too.
-        let kept = without_duplicates(windows_menu(), &[]);
+        let kept = without_duplicates(windows_menu(), &[], &[]);
         assert_eq!(
             labels(&kept),
             [

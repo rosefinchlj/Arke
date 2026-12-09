@@ -155,6 +155,12 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   been destroyed by Windows when GPUI drops it, so hiding it, revoking its drop target and
   destroying it again each failed and logged an "invalid window handle" error (four per closed
   Properties window). They are skipped when `IsWindow` says the window is gone.
+- `src/events.rs` `handle_destroy_msg`: the drop target is revoked in `WM_DESTROY`. It holds the
+  window's state, renderer included, and OLE only lets go of it while the window exists; revoked
+  when GPUI dropped the window, as upstream does, it stayed for good after a close from the title
+  bar or Alt+F4: about 30 MB and 90 MB of GPU memory per window, for as long as Arke ran in the
+  tray. Measured on the ARM64 test PC after 15 windows: 569 MB and 1.45 GB of GPU memory before,
+  118 MB and none after. Worth offering upstream. (#986, #658)
 - `src/window.rs` `WindowsDragDropHandler::Drop`: the dropped files are asked for again when the
   drop happens, not only when the drag enters. 7-Zip and NanaZip list placeholder paths during the
   drag and only extract to a temp folder when asked after the button is released (and delete it
@@ -295,6 +301,15 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   `PlatformInput::MouseExited` at the last pointer position. Upstream only updated the window's
   hovered status, and since Windows sends no move once the pointer is out, whatever was resting
   under the pointer (a hover, a popup opened for it) stayed as it was. (#841)
+- `src/events.rs` `handle_system_theme_changed`: the appearance callback runs on every
+  `ImmersiveColorSet`, not only when light or dark changed: Windows sends the same message when
+  the accent color changes, which Arke follows. (#958)
+- `src/dispatcher.rs` `dispatch_on_main_thread`: a task that comes in while the app quits, after
+  its platform window is gone, is no longer logged as an "Invalid window handle" error. (#934)
+- `src/shaders.hlsl` `polychrome_sprite_vertex`, `polychrome_sprite_fragment`: an image is only
+  sampled inside its own atlas tile. Drawn bigger than it is, its outer edge blended in the
+  image beside it in the atlas, as a faint line along its right or bottom. Worth offering
+  upstream.
 - `src/window.rs` `a11y_init`: the accessibility adapter starts out knowing the window is focused
   when it is the active window (`GetActiveWindow`, what `WM_ACTIVATE` reports), not only when it
   is the foreground window. The first `WM_ACTIVATE` comes before the adapter exists, and the

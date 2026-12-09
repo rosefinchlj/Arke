@@ -8,11 +8,7 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
 
-use crate::shell_new::{ClassesSource, NewFill, NewType, NewTypes, RegData};
-
-/// Windows' own "Shortcut" under "New" when `.lnk` registers none: its wizard, given the new
-/// file, as File Explorer starts it.
-const LINK_WIZARD: &str = r"%SystemRoot%\system32\rundll32.exe appwiz.cpl,NewLinkHere %1";
+use crate::shell_new::{ClassesSource, NewFill, NewTypes, PackagedType, RegData};
 
 /// The real `HKEY_CLASSES_ROOT`.
 struct Classes;
@@ -64,23 +60,32 @@ impl ClassesSource for Classes {
         .map(|dir| PathBuf::from(expand(dir)).join(given))
         .find(|path| path.is_file())
     }
+
+    fn packaged(&self) -> Vec<PackagedType> {
+        crate::windows::packaged::new_types()
+            .into_iter()
+            .filter_map(|(package, root, kind)| {
+                let template = root.join(&kind.template);
+                template.is_file().then(|| PackagedType {
+                    label: kind
+                        .name
+                        .map(|name| {
+                            let name = crate::windows::packaged::resource_name(&package, &name);
+                            crate::windows::text::resolve_indirect(&name)
+                        })
+                        .filter(|name| !name.trim().is_empty()),
+                    ext: kind.ext,
+                    template,
+                })
+            })
+            .collect()
+    }
 }
 
-/// Every file type registered for "New", and the shortcut (Windows' wizard when `.lnk` names
-/// none). Reads every extension's key: a background thread, and kept by the caller.
+/// Every file type registered for "New", and the shortcut. Reads every extension's key: a
+/// background thread, and kept by the caller.
 pub fn types() -> NewTypes {
-    let mut found = crate::shell_new::scan(&Classes);
-    if found.shortcut.is_none() {
-        found.shortcut = Some(NewType {
-            ext: ".lnk".into(),
-            label: String::new(),
-            item_name: None,
-            fill: NewFill::Command(LINK_WIZARD.into()),
-            rename: false,
-            icon: None,
-        });
-    }
-    found
+    crate::shell_new::scan(&Classes)
 }
 
 /// Gives the file Arke just made at `path` what its type starts with: the template's or the

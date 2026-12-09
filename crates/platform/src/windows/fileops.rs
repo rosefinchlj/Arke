@@ -48,10 +48,11 @@ pub use clipboard::{
     set_clipboard_text,
 };
 pub use drag::{
-    DragOutcome, drag_object_out, drag_out, drag_out_recycled, other_window_at_cursor, recycle_ids,
-    window_at_cursor,
+    DragOutcome, drag_object_out, drag_out, drag_out_recycled, escape_pressed,
+    other_window_at_cursor, recycle_ids, window_at_cursor,
 };
-use engine::{long_form, recycled_key};
+pub(crate) use engine::long_form;
+use engine::recycled_key;
 pub use perform::{perform, perform_elevated, perform_settled, perform_tracked, perform_undoable};
 pub(crate) use recycle_bin::in_recycle_bin;
 pub use recycle_bin::purge_recycled;

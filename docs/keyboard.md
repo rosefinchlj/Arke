@@ -44,7 +44,7 @@ Moving and selecting:
 | Home, End | First or last item |
 | Shift+Up, Down, Page Up, Page Down, Home, End | Extend the selection |
 | Ctrl+A | Select all |
-| Ctrl+Space | Add or remove the item under the cursor from the selection |
+| Ctrl+Space or Ctrl+Alt+Space | Add or remove the item under the cursor from the selection. Use Ctrl+Alt+Space where Ctrl+Space turns a Chinese input method on and off |
 | Type letters | Jump to the next item whose name starts with what you typed (type-to-jump). Space is part of the name while you are typing. With a Chinese, Japanese or Korean input method, the jump comes when you commit what you composed; the composition shows in a small box under the selected item |
 | Esc | Close Quick look if it is open, otherwise clear the filter, otherwise clear the selection |
 
@@ -244,7 +244,7 @@ opens the path in the same tab, and Esc goes back to Home.
 | Delete or Backspace | Remove the filter under the cursor |
 | Esc | Close an open menu, then the panel |
 
-The search box shows the filters as tokens before the text and the scope on its right; a box too narrow for every token shows one counting them. The search syntax is described in the [README](../README.md#search-syntax).
+The search box shows the filters as tokens before the text and the scope on its right; a box too narrow for every token shows one counting them. The [search syntax](search.md) has its own page.
 
 ## Go to folder and the command palette
 

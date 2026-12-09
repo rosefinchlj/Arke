@@ -873,9 +873,10 @@ impl Explorer {
     /// one). A folder takes drops itself. A file inside a folder expanded in the list passes them
     /// to that folder, which is where it sits (#260): dropped on the folder's own file, a file
     /// stays put instead of moving up a level. Other files take none (the list's folder does).
+    /// Among search results only a folder found takes them; nothing else there does.
     pub(in crate::explorer) fn drop_dir(&self, ix: usize) -> Option<(PathBuf, bool)> {
         if self.search.mode {
-            return None;
+            return self.path_at(ix).filter(|(_, is_dir)| *is_dir);
         }
         let model = self.model.as_ref()?;
         let entry = self.view()?.get(ix)?.clone();

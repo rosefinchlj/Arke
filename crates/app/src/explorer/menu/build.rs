@@ -39,6 +39,8 @@ impl Explorer {
             return;
         }
         window.focus(&self.list_focus, cx);
+        // This press decides what the menu is for; a pending point-to-select must not (#935).
+        self.press.hover_pick = None;
         if self.search.mode {
             self.search_right_press(ix);
         } else if let Some(view) = self.view()
@@ -67,6 +69,8 @@ impl Explorer {
         if self.renaming.is_some() || self.model.is_none() {
             return;
         }
+        // This press decides what the menu is for; a pending point-to-select must not (#935).
+        self.press.hover_pick = None;
         // With mouse gestures on, a press on empty space may become one; the folder menu then
         // opens on release instead.
         if self.begin_right_gesture(event, window, cx) {

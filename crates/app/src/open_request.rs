@@ -446,7 +446,7 @@ pub(crate) fn shell_window(args: &Args) -> Option<platform::takeover::ShowInFold
     );
     platform::takeover::catch_show_in_folder(folder.clone(), |folder, items| {
         let count = items.len();
-        let outcome = instance::send(&Request::Select { folder, items }, instance::CLIENT_TIMEOUT);
+        let outcome = instance::send(&Request::Select { folder, items }, instance::OPEN_TIMEOUT);
         log::info!("shell window: {count} selected items forwarded: {outcome:?}");
     })
 }

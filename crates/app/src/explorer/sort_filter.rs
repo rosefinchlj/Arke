@@ -343,7 +343,7 @@ impl Explorer {
         }
         if let Some(view) = self.view() {
             self.selection.retain_visible(&view);
-            self.press.narrow_to = None;
+            self.press.on_release = None;
         }
     }
 

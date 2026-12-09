@@ -1021,6 +1021,12 @@ impl ContextMenu {
             .collect()
     }
 
+    /// Test helper: how many sources read on their own are in (pinned and packaged commands').
+    #[cfg(test)]
+    pub(crate) const fn parts_read(&self) -> usize {
+        self.parts.len()
+    }
+
     /// Test helper: the rows under "Show more options" (submenus with ` ›`, separators as `—`),
     /// whether or not it is open.
     #[cfg(test)]

@@ -588,6 +588,34 @@ fn rename_with_extensions_hidden_keeps_the_extension(cx: &mut TestAppContext) {
     );
 }
 
+/// #998: spaces typed at the end of the visible part don't stay before the hidden extension. A
+/// name that already had one and isn't edited is left alone.
+#[gpui::test]
+fn a_space_before_the_hidden_extension_goes(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(
+        cx,
+        &shell,
+        false,
+        vec![file("a .txt", 1), file("report.docx", 1)],
+    );
+    cx.simulate_keystrokes("home f2 enter");
+    cx.run_until_parked();
+    assert!(view.update(cx, |v, _| v.renaming.is_none()));
+    assert!(shell.ops().is_empty(), "nothing edited, nothing renamed");
+    cx.simulate_keystrokes("end f2 ctrl-a");
+    cx.simulate_input("notes  ");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\x\report.docx"),
+            new_name: "notes.docx".into(),
+        }]
+    );
+}
+
 /// Typing a new extension with extensions hidden gives `name.newext.oldext`, as File Explorer
 /// does; the extension is still the old one, so the "change the extension?" question isn't asked.
 #[gpui::test]

@@ -1,6 +1,7 @@
 //! Where a press and drag on a row starts decides what it does, as in File Explorer (#917, #871):
 //! on the item's icon or on the text of one of its cells it drags the item; on the row's blank
-//! space (after a short name, the empty part of the right-aligned Size cell) it draws a marquee.
+//! space (after a short name, the empty part of the right-aligned Size cell) it draws a marquee,
+//! unless the row was selected already: a selected row drags from anywhere (#973).
 
 use super::*;
 use crate::prefs::Col;
@@ -141,6 +142,70 @@ fn a_drag_from_the_blank_after_a_short_name_draws_a_marquee(cx: &mut TestAppCont
     assert!(x < left + width, "still in the Name column");
     let from = point(x, name.center().y);
     assert_marquee(&view, cx, from, "the blank after the name");
+}
+
+/// #973: files selected with a marquee drag together from the blank space of any of their rows,
+/// and a single selected one does too; a row that isn't selected still draws a new marquee.
+#[gpui::test]
+fn a_selected_row_drags_from_its_blank_space(cx: &mut TestAppContext) {
+    let (view, cx) = open_rows(cx);
+    let x = drawn(cx, "name:a.txt").right() + px(40.);
+    let blank = |cx: &mut VisualTestContext, row: f32| on_row(&view, cx, x, row);
+    let first = blank(cx, 0.);
+    assert_marquee(&view, cx, first, "the blank of an unselected row");
+
+    let second = blank(cx, 1.);
+    press_and_move(&view, cx, second);
+    assert!(cx.update(|_, cx| cx.has_active_drag()), "the files drag");
+    assert!(!view.update(cx, |v, _| v.marquee_started_for_test()));
+    let dragged = view.update(cx, |v, _| v.dragged(1, false).paths.len());
+    assert_eq!(dragged, 3, "all the selected files");
+    release(&view, cx, second);
+
+    // One selected file, by a click on its row.
+    let fourth = blank(cx, 3.);
+    cx.simulate_click(fourth, Modifiers::none());
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["d.txt"]);
+    assert_drags(&view, cx, fourth, "the blank of the selected row");
+
+    // The others are not selected: a marquee again, in place of that selection.
+    assert_marquee(&view, cx, first, "the blank of another row");
+}
+
+/// Ctrl pressed before dragging selected files copies all of them, as in File Explorer: the press
+/// unselects none, and a Ctrl+click without a drag takes the item out on release.
+#[gpui::test]
+fn a_ctrl_drag_takes_the_whole_selection(cx: &mut TestAppContext) {
+    let (view, cx) = open_rows(cx);
+    let names = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    let ctrl = Modifiers::control();
+    let first = drawn(cx, "name:a.txt").center();
+    let second = drawn(cx, "name:b.txt").center();
+    let third = drawn(cx, "name:c.txt").center();
+    cx.simulate_click(first, Modifiers::none());
+    cx.simulate_click(second, ctrl);
+    cx.simulate_click(third, ctrl);
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
+
+    // From the name, and from the row's blank space.
+    for from in [second, point(second.x + px(80.), second.y)] {
+        let to = from + point(px(30.), px(4.));
+        cx.simulate_mouse_down(from, MouseButton::Left, ctrl);
+        cx.simulate_mouse_move(from + point(px(8.), px(2.)), Some(MouseButton::Left), ctrl);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), ctrl);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| cx.has_active_drag()), "the files drag");
+        assert_eq!(view.update(cx, |v, _| v.dragged(1, false).paths.len()), 3);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_up(to, MouseButton::Left, ctrl);
+        cx.run_until_parked();
+        assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"], "still selected");
+    }
+
+    cx.simulate_mouse_down(second, MouseButton::Left, ctrl);
+    assert_eq!(names(cx).len(), 3, "not before the release");
+    cx.simulate_mouse_up(second, MouseButton::Left, ctrl);
+    assert_eq!(names(cx), ["a.txt", "c.txt"]);
 }
 
 #[gpui::test]

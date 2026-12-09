@@ -152,11 +152,11 @@ pub(crate) use super::windows::eject::eject_with_shell_verb;
 #[cfg(not(windows))]
 pub(crate) use super::unported::sys::take_virtual_drop;
 #[cfg(not(windows))]
-pub(crate) use super::unported::sys::{clipboard_thread, drop_thread};
+pub(crate) use super::unported::sys::{ask_for_clipboard_files, clipboard_thread, drop_thread};
 #[cfg(windows)]
 pub(crate) use super::windows::take_virtual_drop;
 #[cfg(windows)]
-pub(crate) use super::windows::{clipboard_thread, drop_thread};
+pub(crate) use super::windows::{ask_for_clipboard_files, clipboard_thread, drop_thread};
 // Drags from other programs: what a drop where the cursor is would do, shown on the cursor (while
 // a drag move is handled), and whether the drag's source allows an effect (true with no such drag)
 #[cfg(not(windows))]
@@ -249,9 +249,10 @@ pub(crate) use super::unported::sys::{
 #[cfg(windows)]
 pub(crate) use super::windows::process::{
     allow_foreground, as_background_helper, attach_parent_console, cap_working_set, end_with_arke,
-    has_visible_window, lift_working_set_cap, memory_use, on_crash, process_running,
-    set_background_priority, set_memory_priority_low, set_thread_background_priority,
-    trim_working_set, wait_for_process, without_any_console, without_console,
+    has_visible_window, keep_stdio_private, lift_working_set_cap, memory_use, on_crash,
+    process_running, set_background_priority, set_memory_priority_low,
+    set_thread_background_priority, trim_working_set, wait_for_process, without_any_console,
+    without_console,
 };
 #[cfg(all(windows, test))]
 pub(crate) use super::windows::process::{in_helper_job, process_alive};

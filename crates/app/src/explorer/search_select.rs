@@ -156,21 +156,27 @@ impl Explorer {
     /// `explorer/selection.rs`).
     pub(super) fn search_press(&mut self, ix: usize, m: Modifiers, click_count: usize) {
         self.similar.unfocus();
-        self.press.narrow_to = None;
+        self.press.on_release = None;
         let Some(keys) = self.search_keys() else {
             return;
         };
         self.adopt_implicit(&keys);
-        if super::selection::press_selection(
+        self.press.on_release = super::selection::press_selection(
             &mut self.search_pick.selection,
             &keys,
             ix,
             m,
             click_count,
-        ) {
-            self.press.narrow_to = Some(ix);
-        }
+        )
+        .map(|what| (ix, what));
         self.search.cursor = Some(ix);
+    }
+
+    /// A Ctrl+click on the selected hit `ix` was let go: it leaves the selection.
+    pub(super) fn search_toggle(&mut self, ix: usize) {
+        if let Some(keys) = self.search_keys() {
+            self.search_pick.selection.toggle(&keys, ix);
+        }
     }
 
     /// Selects only hit `ix` (arrow keys, a click inside a multi-selection, a right-click

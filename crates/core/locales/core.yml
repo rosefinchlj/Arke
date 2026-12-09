@@ -806,6 +806,17 @@ archive.needs_file:
   ru: "Архивы %{format} можно читать только из файла на диске"
   fr: "Les archives %{format} ne peuvent être lues qu'à partir d'un fichier sur le disque"
   ko: "%{format} 압축 파일은 디스크에 있는 파일에서만 읽을 수 있습니다"
+archive.missing_part:
+  en: "A part of this split archive is missing: %{name}"
+  zh-TW: "這個分卷壓縮檔缺少一個部分：%{name}"
+  zh-CN: "这个分卷压缩文件缺少一个部分：%{name}"
+  de: "Ein Teil dieses mehrteiligen Archivs fehlt: %{name}"
+  es: "Falta una parte de este archivo dividido: %{name}"
+  pt-BR: "Falta uma parte deste arquivo compactado dividido: %{name}"
+  ja: "この分割アーカイブのパーツが見つかりません: %{name}"
+  ru: "Не хватает части этого многотомного архива: %{name}"
+  fr: "Une partie de cette archive fractionnée est introuvable : %{name}"
+  ko: "이 분할 압축 파일의 일부가 없습니다: %{name}"
 # ─── Date keywords for dm:… (English always works; these are the localized forms, comma-separated)
 query.dm.today:
   en: today

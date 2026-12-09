@@ -559,12 +559,14 @@ impl Explorer {
     // ───────────────────────── Listings ─────────────────────────
 
     /// How expanded folders and the column view's parent column are listed: the tab's sort and
-    /// hidden-items setting, watched.
+    /// hidden-items setting, watched. A folder shortcut shows what it holds: only opening it goes
+    /// to its target.
     pub(super) const fn tree_list_options(&self) -> ListOptions {
         ListOptions {
             sort: self.sort,
             show_hidden: self.display.show_hidden,
             watch: true,
+            follow_shortcut: false,
         }
     }
 

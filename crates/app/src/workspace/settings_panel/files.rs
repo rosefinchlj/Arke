@@ -250,7 +250,7 @@ on_off_row!(
     fast_copy,
     Icon::Bolt,
     t!("settings.fast_copy"),
-    None,
+    Some(t!("settings.fast_copy_desc")),
     "fast-copy",
     fast_copy
 );

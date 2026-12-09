@@ -1464,6 +1464,53 @@ fn tab_from_the_first_home_card_walks_on(cx: &mut TestAppContext) {
     assert!(went[1..].contains(&start), "and comes back: {went:?}");
 }
 
+/// #34: turning off "Keep running" also stops folders opening in Arke, which its row says while
+/// they do; Win+E, which does nothing then, shows as off. Turned on there, all three are on.
+#[gpui::test]
+fn win_e_shows_off_while_folders_dont_open_in_arke(cx: &mut TestAppContext) {
+    use crate::settings::SettingsStore;
+    let (_ws, cx) = window(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.keep_running = true;
+                    st.open_folders_in_arke = true;
+                    st.win_e_opens_arke = true;
+                },
+                cx,
+            );
+        });
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    let warning = t!("settings.keep_running_takeover");
+    let press = |cx: &mut VisualTestContext, page: &str, id: &'static str| {
+        settings_category(cx, page);
+        cx.run_until_parked();
+        let said = tree(cx).to_string().contains(&*warning);
+        let at = cx.debug_bounds(id).expect(id).center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        said
+    };
+    let win_e = |cx: &mut VisualTestContext| {
+        settings_category(cx, &t!("settings.page_integration"));
+        cx.run_until_parked();
+        named_as(&tree(cx), "Switch", &t!("settings.win_e"))["aria"]["toggled"].clone()
+    };
+    assert_eq!(win_e(cx), Value::String("True".into()));
+    let general = t!("settings.page_general").into_owned();
+    assert!(press(cx, &general, "keep-running"), "said before it's off");
+    let s = settings(cx);
+    assert!(!s.keep_running && !s.open_folders_in_arke);
+    assert_eq!(win_e(cx), Value::String("False".into()));
+    press(cx, &t!("settings.page_integration"), "win-e");
+    let s = settings(cx);
+    assert!(s.keep_running && s.open_folders_in_arke && s.win_e_opens_arke);
+    assert_eq!(win_e(cx), Value::String("True".into()));
+}
+
 /// The node with role `role` named `name`.
 fn named_as<'a>(tree: &'a Value, role_is: &str, name: &str) -> &'a Value {
     nodes(tree)
@@ -2116,6 +2163,25 @@ fn a_clicked_tab_menu_gives_the_keys_back(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert_eq!(ws_menu(&ws, cx), None);
     assert_eq!(focused(&tree(cx)), file, "back on the file");
+}
+
+/// #880: a file is read by the name the list shows, without its extension while extensions are
+/// hidden.
+#[gpui::test]
+fn a_file_is_read_without_a_hidden_extension(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down");
+    let name = |cx: &mut VisualTestContext| {
+        let (_, label) = focused(&tree(cx));
+        label.split(", ").next().unwrap_or_default().to_owned()
+    };
+    let whole = name(cx);
+    let (stem, _) = whole.rsplit_once('.').expect("a name with an extension");
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.show_extensions = false, cx));
+    });
+    assert_eq!(name(cx), stem);
 }
 
 /// Quick look is read as what is focused while it is open, with its details (type, size) as the

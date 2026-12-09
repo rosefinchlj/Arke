@@ -58,6 +58,59 @@ pub(super) fn alerts(cx: &mut VisualTestContext) -> Vec<String> {
         .collect()
 }
 
+/// #1007: a share whose root holds a folder shortcut's two files, pointing back at the share, was
+/// opened over and over. It is listed as it is, and F5 keeps it on screen.
+#[gpui::test]
+fn a_folder_shortcut_to_itself_is_listed(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let share = r"\\nas\Common Folders";
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    fs.insert_dir(
+        share,
+        vec![
+            file("desktop.ini", 64),
+            file("plan.txt", 1),
+            file("target.lnk", 128),
+        ],
+    );
+    fs.set_content(
+        format!(r"{share}\desktop.ini"),
+        b"[.ShellClassInfo]\r\nCLSID2={0AFACED1-E828-11D1-9187-B532F1E9575D}\r\nFlags=2\r\n"
+            .to_vec(),
+    );
+    let shell = Arc::new(FakeShell::default());
+    shell.shortcuts.lock().push((
+        PathBuf::from(format!(r"{share}\target.lnk")),
+        PathBuf::from(share),
+        true,
+    ));
+    let (ws, cx) = setup_workspace_with(cx, Arc::clone(&fs), shell, r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    view.update(cx, |v, cx| v.navigate(share.into(), NavKind::New, cx));
+    wait_until(cx, &view, "the share is listed", loaded(share));
+    fs.insert_dir(
+        share,
+        vec![
+            file("desktop.ini", 64),
+            file("new.txt", 1),
+            file("target.lnk", 128),
+        ],
+    );
+    view.update(cx, |v, cx| v.navigate(share.into(), NavKind::Refresh, cx));
+    wait_until(cx, &view, "refreshed", |v| {
+        names(v).iter().any(|name| name == "new.txt")
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.history.can_go_back());
+        assert_eq!(
+            v.history.back_target(),
+            Some(&arke_core::Location::Folder(r"C:\o".into())),
+            "one step in the history"
+        );
+    });
+}
+
 /// Map network drive: Arke's dialog collects folder, letter and credentials and connects in the
 /// background. Failures show in the dialog for editing; it closes only on success. The password
 /// never appears in debug output.

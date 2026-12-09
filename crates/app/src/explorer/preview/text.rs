@@ -61,6 +61,12 @@ const QUEUE_KEEP: usize = 8;
 const LOOK_LINE_HEIGHT: f32 = 1.6;
 /// Advance of a Cascadia Mono character in ems, for estimating where lines wrap.
 const CHAR_EM: f32 = 0.6;
+/// A wrapped line longer than this, in bytes, is cut into rows by width alone and only its rows on
+/// screen are laid out ([`long_line`]). Laid out whole, a JSON file that is one line of 60 KB
+/// shaped and painted all of it, in thousands of colored runs, every frame (#951).
+const LONG_LINE: usize = 4096;
+/// Characters per row of a long line while the view's width isn't known yet.
+const FIRST_PER_ROW: usize = 80;
 
 #[cfg(test)]
 thread_local! {
@@ -782,6 +788,8 @@ pub(crate) struct TextLayout {
     shift: i64,
     /// Without wrapping: the widest text laid out, so the sideways range only grows
     widest: Pixels,
+    /// Long lines laid out at this width: their text and where its rows start
+    long: HashMap<usize, (SharedString, Rc<[usize]>)>,
 }
 
 /// The lines a frame lays out.
@@ -795,6 +803,8 @@ struct Plan {
     end: usize,
     /// Rows of the whole text
     total: u64,
+    /// The rows on screen, and a few around them
+    seen: Range<u64>,
 }
 
 impl TextLayout {
@@ -837,6 +847,7 @@ impl TextLayout {
         self.key = Some(key);
         self.per_row = if key.wrap { per_row } else { 0 };
         self.measured.clear();
+        self.long.clear();
         // Unwrapped (or before the width is known) every line is one row: no need to look at
         // each line's length. Wrapped, this goes through every line once per width.
         self.runs = (0..key.count.div_ceil(LAYOUT_RUN))
@@ -952,7 +963,29 @@ impl TextLayout {
             anchor_y: y,
             end,
             total,
+            seen: row_at.saturating_sub(OVERSCAN)..row_at + view_rows + OVERSCAN,
         }
+    }
+
+    /// Where the rows of long line `ix` start ([`row_starts`]), worked out once per width.
+    fn long_starts(&mut self, ix: usize, line: &SharedString) -> Rc<[usize]> {
+        if let Some((text, starts)) = self.long.get(&ix)
+            && text == line
+        {
+            return Rc::clone(starts);
+        }
+        let per_row = if self.per_row == 0 {
+            FIRST_PER_ROW
+        } else {
+            self.per_row
+        };
+        let starts: Rc<[usize]> = row_starts(line, per_row).into();
+        // Only the ones around the screen are asked for again.
+        if self.long.len() >= BLOCK {
+            self.long.clear();
+        }
+        self.long.insert(ix, (line.clone(), Rc::clone(&starts)));
+        starts
     }
 }
 
@@ -983,14 +1016,90 @@ impl RowLook {
     }
 }
 
+/// Where each row of `text` starts, cut at `per_row` characters. Wide characters (CJK, emoji)
+/// count for more, so no row is wider than the view.
+fn row_starts(text: &str, per_row: usize) -> Vec<usize> {
+    let wide = 1. / CHAR_EM;
+    let room = per_row.max(2) as f32;
+    let mut starts = vec![0];
+    let mut used = 0.;
+    for (at, c) in text.char_indices() {
+        let width = if u32::from(c) < 0x1100 { 1. } else { wide };
+        if used + width > room {
+            starts.push(at);
+            used = 0.;
+        }
+        used += width;
+    }
+    starts
+}
+
+/// `marks` (in order, apart) within `row`, counted from its start.
+fn marks_in(
+    marks: &[(Range<usize>, gpui::HighlightStyle)],
+    row: &Range<usize>,
+) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+    let first = marks.partition_point(|(range, _)| range.end <= row.start);
+    marks[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < row.end)
+        .map(|(range, style)| {
+            let start = range.start.max(row.start) - row.start;
+            (start..range.end.min(row.end) - row.start, *style)
+        })
+        .collect()
+}
+
+/// A long line's text: as tall as all its rows (`starts`), with only those in `seen` in it.
+fn long_line(
+    ix: usize,
+    (line, marks): (SharedString, Vec<(Range<usize>, gpui::HighlightStyle)>),
+    starts: &[usize],
+    seen: Range<usize>,
+    line_h: Pixels,
+    select: &TextSelect,
+) -> gpui::Div {
+    let selected = select.range_in(ix, &line);
+    let seen = seen.start.min(starts.len())..seen.end.min(starts.len());
+    let top = line_h * seen.start as f32;
+    let rows = seen.map(|row| {
+        let range = starts[row]..starts.get(row + 1).copied().unwrap_or(line.len());
+        let text = SharedString::from(line[range.clone()].to_owned());
+        let selected = selected.as_ref().and_then(|s| {
+            let part = s.start.max(range.start)..s.end.min(range.end);
+            (part.start < part.end).then(|| part.start - range.start..part.end - range.start)
+        });
+        let styled = gpui::StyledText::new(text.clone())
+            .with_highlights(select_highlights(marks_in(&marks, &range), selected));
+        let probe = select.probe_row(ix, line.clone(), range.start, text, styled.layout().clone());
+        div()
+            .relative()
+            .h(line_h)
+            .whitespace_nowrap()
+            .child(styled)
+            .child(probe)
+    });
+    div().h(line_h * starts.len() as f32).child(
+        div()
+            .absolute()
+            .top(top)
+            .flex()
+            .flex_col()
+            .items_start()
+            .children(rows),
+    )
+}
+
 /// One line's row: its number, and its text (empty while its block is read), which can be
-/// selected on `select`'s surface. `model_rows` is what the model has for it, `est` its estimate.
+/// selected on `select`'s surface. `model_rows` is what the model has for it, `est` its estimate;
+/// `seen` the rows of it on screen, for a long line.
 fn line_row(
     ix: usize,
     line: Option<Line>,
     look: RowLook,
     layout: &Rc<RefCell<TextLayout>>,
     (model_rows, est): (u32, u32),
+    seen: Range<usize>,
     select: &TextSelect,
 ) -> AnyElement {
     #[cfg(test)]
@@ -1019,11 +1128,23 @@ fn line_row(
                 )
             })
             .collect();
-        let selected = select.range_in(ix, &line);
-        let styled =
-            gpui::StyledText::new(line.clone()).with_highlights(select_highlights(marks, selected));
-        let probe = select.probe(ix, line, styled.layout().clone());
-        text = text.child(styled).child(probe);
+        if look.wrap && line.len() > LONG_LINE {
+            let starts = layout.borrow_mut().long_starts(ix, &line);
+            text = text.child(long_line(
+                ix,
+                (line, marks),
+                &starts,
+                seen,
+                look.line_h,
+                select,
+            ));
+        } else {
+            let selected = select.range_in(ix, &line);
+            let styled = gpui::StyledText::new(line.clone())
+                .with_highlights(select_highlights(marks, selected));
+            let probe = select.probe(ix, line, styled.layout().clone());
+            text = text.child(styled).child(probe);
+        }
         if !look.wrap {
             text = text.child(widest_probe(Rc::clone(layout)));
         }
@@ -1134,11 +1255,27 @@ pub(super) fn code_view(
     let layout = Rc::clone(doc.layout(large));
     let (plan, sizes, widest) = plan_frame(doc, &layout, look, font, scroll);
     doc.want(plan.start..plan.end);
+    // The row each line laid out starts at.
+    let above: u64 = sizes[..plan.anchor - plan.start]
+        .iter()
+        .map(|(rows, _)| u64::from(*rows))
+        .sum();
+    let mut y = plan.anchor_y.saturating_sub(above);
+    let tops: Vec<u64> = sizes
+        .iter()
+        .map(|(rows, _)| {
+            let top = y;
+            y += u64::from(*rows);
+            top
+        })
+        .collect();
     let rows = |lines: Range<usize>| -> Vec<AnyElement> {
         lines
             .map(|ix| {
-                let size = sizes[ix - plan.start];
-                line_row(ix, doc.line(ix), look, &layout, size, select)
+                let at = ix - plan.start;
+                let within = |row: u64| row.saturating_sub(tops[at]) as usize;
+                let seen = within(plan.seen.start)..within(plan.seen.end);
+                line_row(ix, doc.line(ix), look, &layout, sizes[at], seen, select)
             })
             .collect()
     };
@@ -1296,6 +1433,29 @@ mod tests {
         );
         assert_eq!(lines[1].marks, [(0..7, Token::Comment)]);
         assert!(code_lines(vec!["let".into()], None)[0].marks.is_empty());
+    }
+
+    /// A long line's rows (#951): `per_row` characters each, fewer where they are wide, and each
+    /// row with its own part of the line's colors.
+    #[test]
+    fn a_long_line_is_cut_into_rows() {
+        assert_eq!(row_starts("", 10), [0]);
+        assert_eq!(row_starts("abcdefghij", 5), [0, 5]);
+        assert_eq!(row_starts("abcdefghijk", 5), [0, 5, 10]);
+        // Three wide characters (nine bytes) fill five columns.
+        assert_eq!(row_starts("測試測試ab", 5), [0, 9]);
+        let style = gpui::HighlightStyle::default();
+        let marks = [(0..3, style), (4..12, style), (20..22, style)];
+        let part = |row: Range<usize>| -> Vec<(usize, usize)> {
+            marks_in(&marks, &row)
+                .into_iter()
+                .map(|(range, _)| (range.start, range.end))
+                .collect()
+        };
+        assert_eq!(part(0..5), [(0, 3), (4, 5)]);
+        assert_eq!(part(5..10), [(0, 5)]);
+        assert_eq!(part(10..15), [(0, 2)]);
+        assert!(part(15..20).is_empty());
     }
 
     /// A line above the screen laid out taller than estimated scrolls the next frame by the

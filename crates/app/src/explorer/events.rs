@@ -65,6 +65,15 @@ impl Explorer {
                 cx.notify();
             }
             AppEvent::OpenFolder(path) => self.navigate(path, NavKind::New, cx),
+            AppEvent::ShortcutTarget { target, token } => {
+                // Not when another folder was opened while a slow server answered.
+                if self.retry_token == token {
+                    if !self.shortcut_targets.contains(&target) {
+                        self.shortcut_targets.push(target.clone());
+                    }
+                    self.navigate(target, NavKind::New, cx);
+                }
+            }
             AppEvent::RevealPath(path) => match (path.parent(), path.file_name()) {
                 (Some(parent), Some(name)) => self.navigate_selecting(
                     parent.to_path_buf(),
@@ -540,9 +549,10 @@ impl Explorer {
         let lnk = path.join("target.lnk");
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
+        let token = self.retry_token;
         spawn_thread("folder-shortcut", move || {
             if let Some((target, _)) = shell.shortcut_target(&lnk) {
-                let _ = tx.send(AppEvent::OpenFolder(target));
+                let _ = tx.send(AppEvent::ShortcutTarget { target, token });
             } else if let Err(error) = shell.open(&lnk, None) {
                 let _ = tx.send(AppEvent::OpenFailed { path: lnk, error });
             }

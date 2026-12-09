@@ -410,6 +410,7 @@ impl Sidebar {
                     .collect()
             },
         );
+        let here = if editing { here } else { Self::fitting(here) };
         // Where the layout editor finds the group's buttons and the row (`layout/marks.rs`).
         let mark = |item| marks::mark(div(), Mark::Item(item));
         let mut buttons: Vec<AnyElement> = Vec::new();
@@ -473,6 +474,24 @@ impl Sidebar {
                         .child(Workspace::sidebar_toggle(self.workspace.clone())),
                 ),
         )
+    }
+
+    /// The buttons of the sidebar's top row a narrow sidebar has room for, beside the mark and the
+    /// sidebar's own button, which they pushed out over the tabs (#985). The layout editor's goes
+    /// first (it is in the menus too), then Refresh (F5), then Forward.
+    fn fitting(mut here: Vec<(crate::layout::Item, bool)>) -> Vec<(crate::layout::Item, bool)> {
+        use crate::layout::Item;
+        let mark = theme::s_4() + theme::icon() + theme::s_8() + theme::s_2();
+        let toggle = theme::s_2() + theme::h_ctl() + theme::s_8();
+        let room = theme::sidebar_full_width() - theme::s_12() - mark - toggle;
+        let button = theme::h_ctl() + theme::s_2();
+        for item in [Item::EditLayout, Item::Refresh, Item::Forward] {
+            if button * here.len() as f32 <= room {
+                break;
+            }
+            here.retain(|(i, _)| *i != item);
+        }
+        here
     }
 
     /// Back in the sidebar's top row: with Settings or a page with nothing before it open, it

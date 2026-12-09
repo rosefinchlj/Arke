@@ -75,6 +75,43 @@ pub trait ClassesSource {
     /// Where the template `file` (`FileName`) is: itself when it is a full path, else the first
     /// of the user's, everyone's and the system's template folders that has it.
     fn template(&self, file: &str) -> Option<PathBuf>;
+    /// The types packaged apps (Paint, Notepad) register in their manifests, which the registry
+    /// has nothing of.
+    fn packaged(&self) -> Vec<PackagedType>;
+}
+
+/// A file type a packaged app registers for "New".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackagedType {
+    /// Its extension, `.bmp`, lowercased.
+    pub ext: String,
+    /// What the menu calls it, when the app says.
+    pub label: Option<String>,
+    /// What a new file is a copy of.
+    pub template: PathBuf,
+}
+
+/// Windows' own "Shortcut" under "New": its wizard, given the new file, as File Explorer starts
+/// it.
+const LINK_WIZARD: &str = r"%SystemRoot%\system32\rundll32.exe appwiz.cpl,NewLinkHere %1";
+
+/// The shortcut as the menu makes it. Windows 11 registers a COM handler for it and no command
+/// (and an empty file, which alone would be a broken shortcut): the wizard then, as when `.lnk`
+/// registers nothing. The wizard names the file, so it is never renamed.
+fn shortcut(found: Option<NewType>) -> NewType {
+    let mut kind = found.unwrap_or_else(|| NewType {
+        ext: ".lnk".into(),
+        label: String::new(),
+        item_name: None,
+        fill: NewFill::Empty,
+        rename: false,
+        icon: None,
+    });
+    if kind.fill == NewFill::Empty {
+        kind.fill = NewFill::Command(LINK_WIZARD.into());
+        kind.rename = false;
+    }
+    kind
 }
 
 /// Extensions File Explorer leaves out of "New" or makes in its own way: the shortcut has its
@@ -90,7 +127,9 @@ pub fn scan(src: &impl ClassesSource) -> NewTypes {
             continue;
         }
         let ext = key.to_lowercase();
-        if LEFT_OUT.contains(&ext.as_str()) {
+        // An extension without a class isn't listed by File Explorer either, whatever it
+        // registers (Windows' leftover `.contact`).
+        if LEFT_OUT.contains(&ext.as_str()) || ext != ".lnk" && text(src, &key, "").is_none() {
             continue;
         }
         let Some(at) = shell_new_key(src, &key) else {
@@ -104,6 +143,33 @@ pub fn scan(src: &impl ClassesSource) -> NewTypes {
         } else {
             out.types.push(found);
         }
+    }
+    out.shortcut = Some(shortcut(out.shortcut));
+    // What packaged apps register, for the types the registry has nothing for.
+    for app in src.packaged() {
+        if app.ext == ".lnk"
+            || LEFT_OUT.contains(&app.ext.as_str())
+            || out.types.iter().any(|t| t.ext == app.ext)
+        {
+            continue;
+        }
+        let Some(label) = app
+            .label
+            .or_else(|| class_name(src, &app.ext))
+            .or_else(|| src.type_name(app.ext.trim_start_matches('.')))
+            .map(|t| t.replace('&', "").trim().to_owned())
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        out.types.push(NewType {
+            icon: class_icon(src, &app.ext),
+            ext: app.ext,
+            label,
+            item_name: None,
+            fill: NewFill::Template(app.template),
+            rename: true,
+        });
     }
     // File Explorer lists them by extension (`.accdb`, `.docx`, …, `.zip`), not by name.
     out.types
@@ -194,12 +260,10 @@ fn read_type(src: &impl ClassesSource, key: &str, ext: &str, at: &str) -> Option
         .map(|t| src.indirect(&t))
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
-    let icon = text(src, at, "IconPath")
-        .or_else(|| {
-            let class = text(src, key, "")?;
-            text(src, &format!(r"{class}\DefaultIcon"), "")
-        })
-        .and_then(|spec| icon_spec(&spec));
+    let icon = match text(src, at, "IconPath") {
+        Some(spec) => icon_spec(&spec),
+        None => class_icon(src, key),
+    };
     Some(NewType {
         ext: ext.to_owned(),
         label,
@@ -208,6 +272,12 @@ fn read_type(src: &impl ClassesSource, key: &str, ext: &str, at: &str) -> Option
         rename: !flag("DontRename"),
         icon,
     })
+}
+
+/// The icon extension key `key`'s class gives its files.
+fn class_icon(src: &impl ClassesSource, key: &str) -> Option<(PathBuf, i32)> {
+    let class = text(src, key, "")?;
+    icon_spec(&text(src, &format!(r"{class}\DefaultIcon"), "")?)
 }
 
 /// `C:\x\app.dll,18` (or `"%ProgramFiles%\x.exe",-2`) as a file, variables filled in, and the
@@ -310,6 +380,7 @@ mod tests {
         keys: HashMap<String, Node>,
         names: HashMap<String, String>,
         templates: Vec<String>,
+        packaged: Vec<PackagedType>,
     }
 
     impl Fake {
@@ -373,6 +444,10 @@ mod tests {
                 .any(|t| t.eq_ignore_ascii_case(file))
                 .then(|| Path::new(r"C:\Windows\ShellNew").join(file))
         }
+
+        fn packaged(&self) -> Vec<PackagedType> {
+            self.packaged.clone()
+        }
     }
 
     /// The kinds of registration Windows and common programs make, as on a real machine.
@@ -395,7 +470,8 @@ mod tests {
             RegData::Bytes(vec![0x50, 0x4b, 0x05, 0x06, 0, 0]),
         );
         // A text-typed `Data`.
-        f.text(r".rtf\ShellNew", "Data", "{\\rtf1}");
+        f.text(".rtf", "", "rtffile")
+            .text(r".rtf\ShellNew", "Data", "{\\rtf1}");
         // The shortcut: its wizard, and no renaming.
         f.text(r".lnk\ShellNew", "NullFile", "")
             .text(
@@ -406,16 +482,25 @@ mod tests {
             .text(r".lnk\ShellNew", "MenuText", "@shell32.dll,-30318")
             .text(r".lnk\ShellNew", "ItemName", "@shell32.dll,-30397")
             .text(r".lnk\ShellNew\Config", "DontRename", "");
-        // Left out: a handler alone, a missing template, a folder type, no name, a wizard type.
-        f.text(
-            r".contact\ShellNew",
+        // Left out: a handler alone, no class, a missing template, a folder type, no name, a
+        // wizard type.
+        f.text(".only", "", "onlyfile").text(
+            r".only\ShellNew",
             "Handler",
             "{11111111-2222-3333-4444-555555555555}",
         );
-        f.text(r".gone\ShellNew", "FileName", "missing.gone");
-        f.text(r".bfc\ShellNew", "NullFile", "")
+        f.text(
+            r".contact\ShellNew",
+            "command",
+            r#""%programFiles%\Windows Mail\Wab.exe" /CreateContact "%1""#,
+        );
+        f.text(".gone", "", "gonefile")
+            .text(r".gone\ShellNew", "FileName", "missing.gone");
+        f.text(".bfc", "", "bfcfile")
+            .text(r".bfc\ShellNew", "NullFile", "")
             .text(r".bfc\ShellNew\Config", "IsFolder", "");
-        f.text(r".noname\ShellNew", "NullFile", "");
+        f.text(".noname", "", "nonamefile")
+            .text(r".noname\ShellNew", "NullFile", "");
         f.text(r".url\ShellNew", "NullFile", "");
         // Not an extension at all.
         f.text(r"Folder\ShellNew", "NullFile", "");
@@ -424,6 +509,7 @@ mod tests {
             ("docx", "Microsoft Word Document"),
             ("zip", "Compressed (zipped) Folder"),
             ("rtf", "Rich Text Format"),
+            ("only", "Handler only"),
             ("contact", "Contact File"),
             ("gone", "Gone"),
             ("bfc", "Briefcase"),
@@ -549,9 +635,74 @@ mod tests {
         );
     }
 
+    /// Windows 11's own registration: a COM handler and an empty file, no command. The wizard
+    /// runs, instead of an empty, broken shortcut being left (#702).
     #[test]
-    fn an_empty_registry_has_nothing() {
-        assert_eq!(scan(&Fake::default()), NewTypes::default());
+    fn a_shortcut_with_only_a_handler_runs_the_wizard() {
+        let mut f = Fake::default();
+        f.text(".lnk", "", "lnkfile")
+            .text(
+                r".lnk\ShellNew",
+                "Handler",
+                "{ceefea1b-3e29-4ef1-b34c-fec79c4f70af}",
+            )
+            .text(r".lnk\ShellNew", "ItemName", "@shell32.dll,-30397")
+            .text(r".lnk\ShellNew", "MenuText", "@shell32.dll,-30318")
+            .text(r".lnk\ShellNew", "NullFile", "")
+            .key(r".lnk\ShellNew\Config");
+        let shortcut = scan(&f).shortcut.expect("the shortcut");
+        assert_eq!(shortcut.fill, NewFill::Command(LINK_WIZARD.into()));
+        assert_eq!(shortcut.item_name.as_deref(), Some("New Shortcut"));
+        assert!(!shortcut.rename);
+    }
+
+    /// Paint's and Python's types come from their apps; one the registry has too is listed once,
+    /// and one without a name of its own takes its class's (#702).
+    #[test]
+    fn packaged_apps_add_their_types() {
+        let mut f = machine();
+        f.text(".py", "", "Python.File")
+            .text("Python.File", "", "Python File");
+        let app = |ext: &str, label: Option<&str>| PackagedType {
+            ext: ext.into(),
+            label: label.map(Into::into),
+            template: PathBuf::from(format!(r"C:\app\new{ext}")),
+        };
+        f.packaged = vec![
+            app(".py", None),
+            app(".txt", Some("Text Document")),
+            app(".bmp", Some("Bitmap image")),
+            app(".bmp", Some("Bitmap image, another app")),
+            app(".nameless", None),
+        ];
+        let types: Vec<(String, String, NewFill)> = scan(&f)
+            .types
+            .into_iter()
+            .map(|t| (t.ext, t.label, t.fill))
+            .collect();
+        let of = |ext: &str| {
+            types
+                .iter()
+                .filter(|t| t.0 == ext)
+                .map(|t| (t.1.as_str(), t.2.clone()))
+                .collect::<Vec<_>>()
+        };
+        let copy = |ext: &str| NewFill::Template(PathBuf::from(format!(r"C:\app\new{ext}")));
+        assert_eq!(of(".bmp"), [("Bitmap image", copy(".bmp"))]);
+        assert_eq!(of(".py"), [("Python File", copy(".py"))]);
+        assert_eq!(of(".txt"), [("Text Document", NewFill::Empty)]);
+        assert!(of(".nameless").is_empty());
+        assert!(types.is_sorted_by_key(|t| t.0.clone()));
+    }
+
+    #[test]
+    fn an_empty_registry_has_only_the_shortcut() {
+        let found = scan(&Fake::default());
+        assert!(found.types.is_empty());
+        assert_eq!(
+            found.shortcut.map(|s| s.fill),
+            Some(NewFill::Command(LINK_WIZARD.into()))
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-use super::recorder::{Done, Recorder};
+use super::recorder::{CancelWindow, Done, Recorder};
 use super::{
     COPYENGINE_E_USER_CANCELLED, Com, Guard, HIDE_PROGRESS, TopItems, explain, failures, message,
     shell_item,
@@ -222,7 +222,7 @@ pub(super) fn recycled_key(folder: &Path, name: &std::ffi::OsStr) -> (String, St
 }
 
 /// `path` with every 8.3 component expanded, or as given when that fails.
-pub(super) fn long_form(path: &Path) -> PathBuf {
+pub(crate) fn long_form(path: &Path) -> PathBuf {
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     let wide = windows::core::HSTRING::from(arke_core::path::verbatim(path).as_os_str());
     let mut buf = vec![0u16; 32_768];
@@ -616,6 +616,10 @@ pub(super) fn run(
             })
             .ok()
     });
+    if let Some(sink) = sink {
+        // SAFETY: every sink given here is a Recorder of this process.
+        unsafe { cancel_anytime(&fo, sink) };
+    }
     // SAFETY: COM is initialized on this thread and fo was created on it.
     let result = unsafe { finish(&fo, flags, owner, silent, elevate) };
     if let Some(cookie) = cookie {
@@ -745,6 +749,24 @@ fn settled_flags(settled: &SettledOp) -> FILEOPERATION_FLAGS {
         flags | FOF_NOCONFIRMATION
     } else {
         flags
+    }
+}
+
+/// With Arke's progress, lets a cancel stop the engine in the middle of an item ([`CancelWindow`]).
+///
+/// # Safety
+/// `fo` must be valid on this thread and `sink` wrap a [`Recorder`] of this process.
+pub(super) unsafe fn cancel_anytime(fo: &IFileOperation, sink: &IFileOperationProgressSink) {
+    if !HIDE_PROGRESS.get() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    if let Some(window) = unsafe { CancelWindow::of(sink) } {
+        // Without it a cancel still stops the engine after the item.
+        // SAFETY: both are valid interfaces; the engine keeps its own reference.
+        if let Err(err) = unsafe { fo.SetProgressDialog(&window) } {
+            log::info!("copy engine didn't take the progress window: {err}");
+        }
     }
 }
 

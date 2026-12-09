@@ -4,4 +4,4 @@
 # 0.11 release build 50,803,200 and a 0.12 one 54,644,224.
 # Raising it is a deliberate change: do it in the pull request that adds the weight, with a reason
 # in the commit message.
-55300000
+55700000

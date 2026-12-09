@@ -18,7 +18,9 @@ use gpui::{
     Window, actions,
 };
 
+use super::dnd::Writable;
 use super::{AppEvent, Explorer, spawn_thread};
+use crate::finish_first::deliver;
 use crate::shell::WindowRef;
 use crate::shell::{
     ClipboardFiles, FileOp, Landing, OpOutcome, OpProgress, Placed, SettledOp, ShellError, Undo,
@@ -509,8 +511,8 @@ type JobOutcome = (
 
 /// The names the top-level items of a settled copy or move land under in its destination: their
 /// own, a Keep both name, or for a folder that merged, the folder's. A copy beside itself is
-/// named by the system, so it isn't known.
-fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
+/// named by the system: known once it is among `created`, what the copy reported making.
+fn landed(settled: &SettledOp, created: &[PathBuf]) -> Vec<Arc<str>> {
     use arke_core::path::key as path_key;
     let (FileOp::Copy { sources, dest } | FileOp::Move { sources, dest }) = &settled.op else {
         return Vec::new();
@@ -522,14 +524,25 @@ fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
         .filter(|item| path_key(&item.folder) == home)
         .map(|item| (path_key(&item.source), &item.landing))
         .collect();
+    let name_of = |path: &Path| {
+        path.file_name()
+            .map(|n| Arc::<str>::from(n.to_string_lossy().as_ref()))
+    };
+    let beside: std::collections::HashMap<String, Arc<str>> =
+        if tops.values().any(|l| **l == Landing::Duplicate) {
+            settled_copies(settled, created)
+                .into_iter()
+                .filter_map(|(source, copy)| Some((path_key(&source), name_of(&copy?)?)))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     sources
         .iter()
         .filter_map(|source| match tops.get(&path_key(source)) {
             Some(Landing::Renamed(name)) => Some(Arc::from(name.as_str())),
-            Some(Landing::Duplicate) => None,
-            _ => source
-                .file_name()
-                .map(|n| Arc::from(n.to_string_lossy().as_ref())),
+            Some(Landing::Duplicate) => beside.get(&path_key(source)).cloned(),
+            _ => name_of(source),
         })
         .collect()
 }
@@ -652,7 +665,12 @@ impl JobEnv {
             Err(ShellError::Items { failed }) => lossy_rerun(&settled, failed).map(Box::new),
             _ => None,
         };
-        (result, undo, false, Some(landed(&settled)), lossy)
+        let created = match &undo {
+            Some(Undo::Remove(created)) => created.as_slice(),
+            _ => &[],
+        };
+        let names = landed(&settled, created);
+        (result, undo, false, Some(names), lossy)
     }
 
     /// `result` of a settled copy, with the copies read back and compared with their sources
@@ -722,7 +740,7 @@ impl JobEnv {
                 SettledOp::plain(op.clone())
             };
             let result = self.shell.file_op_elevated(&settled, self.owner, progress);
-            (result, Some(landed(&settled)))
+            (result, Some(landed(&settled, &[])))
         }))
         .unwrap_or_else(|_| (Err(job_crashed()), None))
     }
@@ -1396,6 +1414,8 @@ impl Explorer {
                         .first()
                         .and_then(|p| p.file_name())
                         .map(|n| (n.to_string_lossy().into_owned(), files.paths.len()));
+                    // Kept until they are copied.
+                    let late = super::late_files::fetch(&files.paths, &progress.cancel);
                     let op = if cut {
                         FileOp::Move {
                             sources: files.paths,
@@ -1409,6 +1429,7 @@ impl Explorer {
                     };
                     verb = op.verb();
                     let (result, undo, handed_off, landed, lossy) = env.run(&op, &progress);
+                    drop(late);
                     if let Some(names) = landed {
                         follow.select = names;
                     }
@@ -1423,11 +1444,12 @@ impl Explorer {
                     result
                 }
             };
-            let _ = tx.send(AppEvent::OpFinished {
+            let finished = AppEvent::OpFinished {
                 verb,
                 result,
                 follow: Box::new(follow),
-            });
+            };
+            deliver(&tx, finished);
         });
         cx.notify();
     }
@@ -1464,11 +1486,14 @@ impl Explorer {
             if matches!(result, Ok(OpOutcome::Done)) {
                 shell.clear_clipboard_if(seq);
             }
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: "recycle.restore",
-                result,
-                follow: Box::new(follow),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "recycle.restore",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
         });
         cx.notify();
     }
@@ -1501,15 +1526,18 @@ impl Explorer {
             let (name, bytes) = match super::paste_data::pasted_file(&*shell, &word, &existing) {
                 Ok(made) => made,
                 Err(error) => {
-                    let _ = tx.send(AppEvent::OpFinished {
-                        verb,
-                        result: Err(error),
-                        follow: Box::new(OpFollowUp {
-                            dest: Some(dest),
-                            job,
-                            ..OpFollowUp::default()
-                        }),
-                    });
+                    deliver(
+                        &tx,
+                        AppEvent::OpFinished {
+                            verb,
+                            result: Err(error),
+                            follow: Box::new(OpFollowUp {
+                                dest: Some(dest),
+                                job,
+                                ..OpFollowUp::default()
+                            }),
+                        },
+                    );
                     return;
                 }
             };
@@ -1526,19 +1554,22 @@ impl Explorer {
                     .map(|()| OpOutcome::Done),
                 other => other,
             };
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    dest: Some(dest),
-                    select: vec![Arc::from(name.as_str())],
-                    undo,
-                    job,
-                    op: Some(Box::new(op)),
-                    lossy,
-                    ..OpFollowUp::default()
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        dest: Some(dest),
+                        select: vec![Arc::from(name.as_str())],
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        lossy,
+                        ..OpFollowUp::default()
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -1599,6 +1630,28 @@ impl Explorer {
         is_move: bool,
         cx: &mut Context<Self>,
     ) {
+        self.run_transfer_with(sources, dest, is_move, Writable::default(), cx);
+    }
+
+    /// Copies files another program dropped; those in `writable` stay writable (#482).
+    pub(super) fn run_dropped_copy(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        writable: Writable,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_transfer_with(sources, dest, false, writable, cx);
+    }
+
+    fn run_transfer_with(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        is_move: bool,
+        writable: Writable,
+        cx: &mut Context<Self>,
+    ) {
         let touched = Some(dest.clone());
         let names: Vec<Arc<str>> = sources
             .iter()
@@ -1618,24 +1671,33 @@ impl Explorer {
         spawn_thread("transfer", move || {
             let verb = op.verb();
             let (result, undo, handed_off, landed, lossy) = env.run(&op, &progress);
+            if !writable.is_empty()
+                && matches!(result, Ok(OpOutcome::Done))
+                && let (Some(names), Some((dest, _))) = (&landed, &arrive)
+            {
+                writable.unlock_copies(dest, names);
+            }
             let arrive = match (landed, arrive) {
                 (Some(names), Some((dir, _))) => Some((dir, names)),
                 (_, arrive) => arrive,
             };
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(op)),
-                    handed_off,
-                    touched,
-                    arrive,
-                    lossy,
-                    ..OpFollowUp::default()
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        handed_off,
+                        touched,
+                        arrive,
+                        lossy,
+                        ..OpFollowUp::default()
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -1661,11 +1723,14 @@ impl Explorer {
                 ..OpFollowUp::default()
             };
             let result = stage_and_move_virtual(drop, dest, &env, &progress, &mut follow);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: "op.copy",
-                result,
-                follow: Box::new(follow),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "op.copy",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
         });
         cx.notify();
     }
@@ -2022,7 +2087,15 @@ impl Explorer {
         let mut typed = renaming.input.read(cx).text().to_owned();
         // An empty box cancels, whatever extension is hidden; otherwise the hidden extension goes
         // back on, so every check below sees the final full name.
+        // Spaces typed at the end of the visible part would end up inside the name (#998); a name
+        // that had some and wasn't edited keeps them.
         if !typed.trim().is_empty() {
+            let old = arke_core::tree::leaf(&renaming.name);
+            if !renaming.hidden_ext.is_empty()
+                && old.strip_suffix(&*renaming.hidden_ext) != Some(typed.as_str())
+            {
+                typed.truncate(typed.trim_end().len());
+            }
             typed.push_str(&renaming.hidden_ext);
         }
         let new_name = typed.trim().to_owned();
@@ -2398,28 +2471,34 @@ impl Explorer {
         spawn_thread("move-to-new-folder", move || {
             let (created, _) = shell.file_op_tracked(&create, owner, &progress);
             if let Err(error) = created {
-                let _ = tx.send(AppEvent::OpFinished {
-                    verb: create.verb(),
-                    result: Err(error),
-                    follow: Box::new(OpFollowUp {
-                        job,
-                        ..OpFollowUp::default()
-                    }),
-                });
+                deliver(
+                    &tx,
+                    AppEvent::OpFinished {
+                        verb: create.verb(),
+                        result: Err(error),
+                        follow: Box::new(OpFollowUp {
+                            job,
+                            ..OpFollowUp::default()
+                        }),
+                    },
+                );
                 return;
             }
             let (result, undo, _, _, lossy) = env.run(&mv, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: mv.verb(),
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(mv)),
-                    lossy,
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: mv.verb(),
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(mv)),
+                        lossy,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2584,11 +2663,14 @@ impl Explorer {
         let follow = OpFollowUp { job, ..follow };
         spawn_thread("undo", move || {
             let result = env.undo(&entry.undo, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: "op.undo",
-                result,
-                follow: Box::new(follow),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "op.undo",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
         });
         cx.notify();
     }
@@ -2763,17 +2845,20 @@ impl Explorer {
         spawn_thread("file-op-elevated", move || {
             let (result, landed) = env.run_elevated(&op, &progress, &answers);
             let refused = progress.refused.load(std::sync::atomic::Ordering::Relaxed);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    job,
-                    arrive: dest.zip(landed),
-                    op: Some(Box::new(op)),
-                    refused,
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        job,
+                        arrive: dest.zip(landed),
+                        op: Some(Box::new(op)),
+                        refused,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2808,16 +2893,19 @@ impl Explorer {
         };
         spawn_thread("file-op-without-properties", move || {
             let (result, undo) = env.run_settled(&rerun, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: plain.then(|| Box::new(rerun.op)),
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: plain.then(|| Box::new(rerun.op)),
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2863,17 +2951,20 @@ impl Explorer {
             {
                 log::warn!("new {name}: not filled: {e}");
             }
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: op.verb(),
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(op)),
-                    lossy,
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: op.verb(),
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        lossy,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2886,6 +2977,49 @@ impl Explorer {
         self.scroll_to_cursor = Some(ScrollStrategy::Nearest);
         self.resolve_cursor();
         cx.notify();
+    }
+
+    /// Whether the user must see `event`, from an operation whose tab closed: a question or a
+    /// failure (not the user declining to run it as administrator).
+    pub(crate) fn needs_user(event: &AppEvent) -> bool {
+        match event {
+            AppEvent::ConflictAsk(_) => true,
+            AppEvent::OpFinished { result, follow, .. } => result.is_err() && !follow.refused,
+            AppEvent::ExtractDone { result, .. } => result.is_err(),
+            AppEvent::CompressDone { result, .. } => result.is_err(),
+            _ => false,
+        }
+    }
+
+    /// Takes over what an operation reports after its own tab closed (`finish_first.rs`).
+    /// `opened`: this window opened for it, so a failure also shows the operation list, which
+    /// the new window's first folder doesn't clear like a toast.
+    pub(crate) fn adopt(&mut self, event: AppEvent, opened: bool, cx: &mut Context<Self>) {
+        let failed = !matches!(event, AppEvent::ConflictAsk(_));
+        let archive = match &event {
+            AppEvent::ExtractDone { job, result, .. } => {
+                result.as_ref().err().map(|e| (*job, "op.extract", e))
+            }
+            AppEvent::CompressDone { job, result, .. } => {
+                result.as_ref().err().map(|e| (*job, "op.compress", e))
+            }
+            _ => None,
+        };
+        if let Some((job, verb, error)) = archive {
+            let failure: Result<OpOutcome, _> = Err(error);
+            crate::op_center::OpCenter::finish(cx, job, verb, &failure);
+            self.error = Some(error.to_string());
+            cx.notify();
+        } else {
+            if failed {
+                // It ends as if it had started here.
+                self.running.start();
+            }
+            self.handle_event(event, cx);
+        }
+        if failed && opened {
+            self.open_ops(cx);
+        }
     }
 
     #[expect(
@@ -3378,6 +3512,31 @@ mod tests {
             folder: PathBuf::from(folder),
             landing,
         }
+    }
+
+    /// What a copy selects once it is done: for an item copied beside itself the copy the system
+    /// named, when the copy reported it; the others' own names.
+    #[test]
+    fn a_copy_beside_itself_lands_under_its_new_name() {
+        let op = SettledOp {
+            items: vec![
+                placed(r"C:\s\a.txt", r"C:\s", Landing::Duplicate),
+                placed(r"D:\b.txt", r"C:\s", Landing::Free),
+            ],
+            ..SettledOp::plain(FileOp::Copy {
+                sources: [r"C:\s\a.txt", r"D:\b.txt"].map(PathBuf::from).to_vec(),
+                dest: PathBuf::from(r"C:\s"),
+            })
+        };
+        let created = [r"C:\s\a - Copy.txt", r"C:\s\b.txt"].map(PathBuf::from);
+        let names = |created: &[PathBuf]| -> Vec<String> {
+            landed(&op, created)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(names(&created), ["a - Copy.txt", "b.txt"]);
+        assert_eq!(names(&[]), ["b.txt"]);
     }
 
     /// Items that failed only for properties the destination can't keep (#613) run again where

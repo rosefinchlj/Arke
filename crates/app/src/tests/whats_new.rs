@@ -618,8 +618,8 @@ fn stays_closed_for_a_new_install_nightly_or_when_off(cx: &mut TestAppContext) {
     assert_eq!(settings(cx).whats_new_seen.as_deref(), Some("0.3.0"));
 }
 
-/// Settings › About: "Show" opens every version, folded (the newest has no highlights); the
-/// switch turns the automatic page off.
+/// Settings › About: "Show" opens every version, folded, but for the newest when it has
+/// highlights: its cards are on top. The switch turns the automatic page off.
 #[gpui::test]
 fn settings_about_shows_it_and_turns_it_off(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -641,16 +641,19 @@ fn settings_about_shows_it_and_turns_it_off(cx: &mut TestAppContext) {
     let names: Vec<&str> = versions.iter().map(|(v, _)| v.as_str()).collect();
     // Every released version, newest first: what the changelog has, down to the first release
     // (not a fixed list, so a release doesn't break this test).
-    let released: Vec<String> = crate::whats_new::releases("en")
+    let releases = crate::whats_new::releases("en");
+    let on_top = usize::from(releases.first().is_some_and(crate::whats_new::highlighted));
+    let folded: Vec<String> = releases
         .into_iter()
+        .skip(on_top)
         .map(|r| r.version)
         .collect();
-    assert_eq!(names, released);
+    assert_eq!(names, folded);
     assert_eq!(names.last(), Some(&"0.1.0"));
     assert!(names.len() >= 4, "{names:?}");
     assert!(
         versions.iter().all(|(_, open)| !open),
-        "all folded, the newest too: {versions:?}"
+        "all folded: {versions:?}"
     );
 }
 

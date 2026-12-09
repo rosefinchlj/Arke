@@ -781,13 +781,8 @@ impl Drop for WindowsWindow {
                 if !unsafe { IsWindow(Some(handle)) }.as_bool() {
                     return;
                 }
-                unsafe {
-                    // Arke: popups take no drops (see `WindowsWindow::new`).
-                    if !this.popup {
-                        RevokeDragDrop(handle).log_err();
-                    }
-                    DestroyWindow(handle).log_err();
-                }
+                // Arke: `WM_DESTROY` revokes the drop target (`handle_destroy_msg`).
+                unsafe { DestroyWindow(handle).log_err() };
             })
             .detach();
     }

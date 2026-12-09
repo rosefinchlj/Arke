@@ -305,6 +305,54 @@ fn the_menu_and_drag_take_a_selection_from_two_folders(cx: &mut TestAppContext) 
     assert_eq!(selected(&view, cx), ["report_top.txt"]);
 }
 
+/// A drop on a folder found goes into that folder; a file found takes none, and neither does the
+/// list itself (it used to put the files in the folder that was searched).
+#[gpui::test]
+fn a_drop_on_results_goes_only_into_a_folder_found(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point, px};
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\s", vec![dir("sub"), file("x_top.txt", 1)]);
+    fs.insert_dir(r"C:\s\sub", vec![dir("x_folder"), file("x_low.txt", 1)]);
+    fs.insert_dir(r"C:\s\sub\x_folder", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = search(cx, fs, Arc::clone(&shell), "x_", 3);
+    let folder = hit_index(&view, cx, r"sub\x_folder");
+    let low = hit_index(&view, cx, r"sub\x_low.txt");
+    let top = hit_index(&view, cx, "x_top.txt");
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.drop_dir_for_test(folder),
+            Some((PathBuf::from(r"C:\s\sub\x_folder"), true))
+        );
+        assert_eq!(v.drop_dir_for_test(top), None);
+    });
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let mut drag = |from: usize, to: f32| {
+        let at = |n: f32| point(bounds.left() + px(60.), bounds.top() + row * (n + 0.5));
+        let start = at(f32::from(u16::try_from(from).unwrap()));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for end in [start + point(px(20.), px(2.)), at(to)] {
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(at(to), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let row_of = |ix: usize| f32::from(u16::try_from(ix).unwrap());
+    drag(low, row_of(top));
+    drag(low, 6.);
+    assert!(shell.ops().is_empty(), "{:?}", shell.ops());
+    drag(top, row_of(folder));
+    wait_shell("moved into the folder found", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\s\x_top.txt")],
+            dest: PathBuf::from(r"C:\s\sub\x_folder"),
+        }]
+    );
+}
+
 /// "Add to shelf" puts every selected hit on the shelf.
 #[gpui::test]
 fn the_shelf_takes_every_selected_result(cx: &mut TestAppContext) {

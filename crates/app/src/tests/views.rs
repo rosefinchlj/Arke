@@ -29,6 +29,26 @@ fn ctrl_wheel(cx: &mut VisualTestContext, view: &Entity<Explorer>, notches: f32)
     cx.run_until_parked();
 }
 
+/// #990: in the icon view Shift+Right and Shift+Left extend the selection an item at a time; in
+/// Details they do nothing.
+#[gpui::test]
+fn shift_left_and_right_extend_the_selection_in_icons(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\i",
+        vec![file("a.txt", 1), file("b.txt", 1), file("c.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\i");
+    wait_until(cx, &view, "load", loaded(r"C:\i"));
+    let names = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    cx.simulate_keystrokes("home shift-right");
+    assert_eq!(names(cx), ["a.txt"]);
+    cx.simulate_keystrokes("ctrl-shift-2 home shift-right shift-right");
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
+    cx.simulate_keystrokes("shift-left");
+    assert_eq!(names(cx), ["a.txt", "b.txt"]);
+}
+
 /// Ctrl+Shift+1..4 pick Explorer's four sizes, Ctrl+wheel steps through them and on into Details
 /// (and back), and the size is remembered for the folder.
 #[gpui::test]

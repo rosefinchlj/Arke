@@ -16,7 +16,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 const MAX_LOG: u64 = 512 * 1024;
@@ -102,6 +102,26 @@ fn format_line(
     args: std::fmt::Arguments<'_>,
 ) -> String {
     format!("[{time} {level:<5} {}] {args}", origin(target, file, line))
+}
+
+/// A log line's time: the PC's own clock with the offset from UTC written out
+/// (`2026-12-08T13:24:55.123+08:00`). Times in UTC read as if nothing had been logged lately (#34).
+fn log_time(now: SystemTime, utc_offset: i64) -> String {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let local = i64::try_from(since.as_secs()).unwrap_or(0) + utc_offset;
+    let (year, month, day) = arke_core::time::civil_from_days(local.div_euclid(86_400));
+    let secs = local.rem_euclid(86_400);
+    let sign = if utc_offset < 0 { '-' } else { '+' };
+    let offset = utc_offset.abs() / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}{sign}{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60,
+        since.subsec_millis(),
+        offset / 60,
+        offset % 60,
+    )
 }
 
 /// Path of the log file, or `None` when logging to the console.
@@ -227,7 +247,7 @@ pub(crate) fn init() {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     builder.format(|buf, record| {
         let line = format_line(
-            buf.timestamp_millis(),
+            log_time(SystemTime::now(), crate::platform::sys::clock().utc_offset),
             record.level(),
             record.target(),
             record.file(),
@@ -495,6 +515,16 @@ mod tests {
         assert!(!flush_queue(&tx, Duration::from_millis(20)));
         drop(rx);
         assert!(!flush_queue(&tx, Duration::from_millis(20)));
+    }
+
+    /// The PC's clock and its offset, whichever side of UTC it is on and across midnight.
+    #[test]
+    fn log_times_are_local_with_the_offset() {
+        // 2026-12-08T20:24:55.123Z.
+        let now = UNIX_EPOCH + Duration::from_millis(1_796_761_495_123);
+        assert_eq!(log_time(now, 0), "2026-12-08T20:24:55.123+00:00");
+        assert_eq!(log_time(now, 8 * 3600), "2026-12-09T04:24:55.123+08:00");
+        assert_eq!(log_time(now, -12_600), "2026-12-08T16:54:55.123-03:30");
     }
 
     #[test]

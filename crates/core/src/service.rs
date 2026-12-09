@@ -48,6 +48,8 @@ pub struct ListOptions {
     pub show_hidden: bool,
     /// Watch the directory for changes.
     pub watch: bool,
+    /// Answer a folder shortcut with [`IoEvent::FolderShortcut`] instead of its contents.
+    pub follow_shortcut: bool,
 }
 
 /// Result of a directory request, delivered to the [`Sink`].
@@ -591,7 +593,7 @@ impl Job {
             }
         }
         // A folder shortcut (#744) is opened at its target, not listed.
-        if !shares && self.answered_as_folder_shortcut(markers, &path) {
+        if !shares && opts.follow_shortcut && self.answered_as_folder_shortcut(markers, &path) {
             return;
         }
         let enumerate = start.elapsed();
@@ -837,6 +839,13 @@ impl Job {
 /// Localized message for an I/O error (common kinds get friendlier text).
 pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     use std::io::ErrorKind;
+    // An HRESULT (0x80070005) has no kind and no text of its own, only its number (#1069).
+    if let Some(code) = err.raw_os_error()
+        && crate::net::win32_code(code) != code
+    {
+        let plain = std::io::Error::from_raw_os_error(crate::net::win32_code(code));
+        return describe_io_error(&plain);
+    }
     match err.kind() {
         ErrorKind::NotFound => t!("io.not_found").into_owned(),
         ErrorKind::PermissionDenied => t!("io.denied").into_owned(),
@@ -874,6 +883,7 @@ mod tests {
             sort: SortSpec::default(),
             show_hidden: true,
             watch,
+            follow_shortcut: true,
         }
     }
 

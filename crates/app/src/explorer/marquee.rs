@@ -2,8 +2,9 @@
 //! select everything inside the box, in a folder's list or in search results. Ctrl adds to the
 //! selection; dragging past the edge auto-scrolls.
 //! Pressing on an item still starts a file drag, like Explorer. In the Details view and the column
-//! view's current column a row's blank space counts as empty space, as in File Explorer (#917):
-//! only its icon and the text of its cells drag the item.
+//! view's current column the blank space of a row that isn't selected counts as empty space, as in
+//! File Explorer (#917): only its icon and the text of its cells drag the item. A selected row
+//! drags from anywhere on it (#973).
 //!
 //! The start point is kept in content coordinates (window minus scroll) so the box grows while
 //! scrolling. Drag events are registered with the window during paint so they arrive outside the
@@ -109,7 +110,7 @@ impl Explorer {
     /// A left press on item `ix`'s row (`on_name`: on its name). When it lands on the row's blank
     /// space, returns the selection a marquee drawn from there starts from, as one from empty
     /// space does: the selection before the press with Ctrl, nothing without. `None`: the press
-    /// is on the item (its icon or a text) and may drag it.
+    /// is on the item (its icon or a text) or the item was selected already, and may drag it.
     pub(super) fn blank_press_base(
         &self,
         ix: usize,
@@ -117,7 +118,12 @@ impl Explorer {
         event: &MouseDownEvent,
         window: &Window,
     ) -> Option<Vec<Arc<str>>> {
-        if is_double_click(event.click_count)
+        let selected = self
+            .view()
+            .and_then(|v| v.get(ix).map(|e| self.selection.contains(&e.name)))
+            .unwrap_or(false);
+        if selected
+            || is_double_click(event.click_count)
             || !self.marquee_allowed()
             || !self.press_on_blank(ix, on_name, event.position, window)
         {
@@ -273,7 +279,7 @@ impl Explorer {
             // Drawn from a row: letting go over that row selects only the box's rows, opens
             // nothing and renames nothing (this runs before the row's click).
             self.press.after_marquee = true;
-            self.press.narrow_to = None;
+            self.press.on_release = None;
             self.press.rename = None;
         }
         cx.notify();

@@ -367,6 +367,14 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        // Arke: the registered drop target holds this window's state, renderer and GPU memory
+        // included, and OLE lets go of it only if told while the window still exists. A window
+        // closed from its title bar was gone by the time upstream told it (when the app drops
+        // the window), so each one kept some 90 MB of GPU memory for as long as the app ran.
+        // Popups take no drops (see `WindowsWindow::new`).
+        if !self.popup {
+            unsafe { windows::Win32::System::Ole::RevokeDragDrop(handle) }.log_err();
+        }
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1653,12 +1661,14 @@ impl WindowsWindowInner {
                     .context("unable to get system appearance when handling ImmersiveColorSet")
                     .log_err()?;
 
-                if new_appearance != self.state.appearance.get() {
-                    self.state.appearance.set(new_appearance);
-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
+                let changed = new_appearance != self.state.appearance.get();
+                self.state.appearance.set(new_appearance);
+                // Arke: also when only the accent color changed, which this message reports too.
+                let mut callback = self.state.callbacks.appearance_changed.take()?;
 
-                    callback();
-                    self.state.callbacks.appearance_changed.set(Some(callback));
+                callback();
+                self.state.callbacks.appearance_changed.set(Some(callback));
+                if changed {
                     // zed#63821: keeps the dark frame the Windows 10 top border needs.
                     configure_dwm_dark_mode(handle, new_appearance, self.needs_win10_top_border());
                 }

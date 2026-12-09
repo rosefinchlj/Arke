@@ -9,42 +9,53 @@ use arke_core::{Entry, NavKind, SearchHit, Selection};
 use gpui::{App, Context, KeyDownEvent, MouseDownEvent, Pixels, ScrollStrategy, Window};
 
 use super::{
-    AppEvent, Escape, Explorer, ExplorerEvent, ExtendFirst, ExtendLast, ExtendNext, ExtendPageDown,
-    ExtendPageUp, ExtendPrev, GoUp, MoveLeft, MoveRight, OpenInNewTab, OpenInSplit, OpenLocation,
-    OpenSelected, SelectAll, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp,
-    SelectPrev, ShowProperties, SpacePreview, Step, ToggleCursor, ViewColumns, ViewDetails,
-    ViewMode, preview, spawn_thread,
+    AppEvent, Escape, Explorer, ExplorerEvent, ExtendFirst, ExtendLast, ExtendLeft, ExtendNext,
+    ExtendPageDown, ExtendPageUp, ExtendPrev, ExtendRight, GoUp, MoveLeft, MoveRight, OpenInNewTab,
+    OpenInSplit, OpenLocation, OpenSelected, SelectAll, SelectFirst, SelectLast, SelectNext,
+    SelectPageDown, SelectPageUp, SelectPrev, ShowProperties, SpacePreview, Step, ToggleCursor,
+    ViewColumns, ViewDetails, ViewMode, preview, spawn_thread,
 };
 use crate::press_guard::is_double_click;
 use crate::settings::Density;
 use crate::theme;
 
+/// What letting go of a press on a selected item does to the selection, unless it was dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OnRelease {
+    /// Only the item stays selected (a plain click inside a multi-selection).
+    Narrow,
+    /// The item leaves the selection (Ctrl+click).
+    Unselect,
+}
+
 /// What a left press on item `ix` of `list` does to `selection`, the same in a folder's list
 /// and in search results: Shift selects a range (keeping the rest with Ctrl), Ctrl toggles,
-/// a plain press selects only the item. Returns `true` for a plain press inside a
-/// multi-selection, which keeps it (it may be dragged) and narrows to the item on release.
+/// a plain press selects only the item. A press on a selected item keeps the selection, as in
+/// File Explorer, since it may be dragged (copied, with Ctrl): returns what the release does.
 pub(super) fn press_selection(
     selection: &mut Selection,
     list: &[Entry],
     ix: usize,
     m: gpui::Modifiers,
     click_count: usize,
-) -> bool {
+) -> Option<OnRelease> {
     let in_selection = list.get(ix).is_some_and(|e| selection.contains(&e.name));
     if m.shift {
         selection.extend_to(list, ix, m.control);
     } else if m.control {
         // Ctrl+double-click opens a folder in a new tab: its second click leaves the item
         // selected, whether the first one selected it or (already selected) unselected it.
-        if !is_double_click(click_count) || !in_selection {
+        if !in_selection {
             selection.toggle(list, ix);
+        } else if !is_double_click(click_count) {
+            return Some(OnRelease::Unselect);
         }
     } else if in_selection && selection.len() > 1 {
-        return true;
+        return Some(OnRelease::Narrow);
     } else {
         selection.select_only(list, ix);
     }
-    false
+    None
 }
 
 impl Explorer {
@@ -385,6 +396,16 @@ impl Explorer {
             return;
         }
         self.extend_index(self.target(Step::Next, w), cx);
+    }
+    pub(super) fn extend_left(&mut self, _: &ExtendLeft, w: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_active() || self.photos_active() {
+            self.extend_index(self.target(Step::Left, w), cx);
+        }
+    }
+    pub(super) fn extend_right(&mut self, _: &ExtendRight, w: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_active() || self.photos_active() {
+            self.extend_index(self.target(Step::Right, w), cx);
+        }
     }
     pub(super) fn extend_page_up(
         &mut self,
@@ -730,10 +751,9 @@ impl Explorer {
         if self.search.mode {
             self.search_press(ix, m, event.click_count);
         } else if let Some(view) = self.view() {
-            self.press.narrow_to = None;
-            if press_selection(&mut self.selection, &view, ix, m, event.click_count) {
-                self.press.narrow_to = Some(ix);
-            }
+            self.press.on_release =
+                press_selection(&mut self.selection, &view, ix, m, event.click_count)
+                    .map(|what| (ix, what));
             if m.shift {
                 self.drop_hidden_selection();
             }
@@ -818,7 +838,8 @@ impl Explorer {
 
     /// Single-click mode (point to select, as in File Explorer): the pointer moved over item `ix`.
     /// Starts the hover timer unless the item already waits for it or the move is a drag, a
-    /// press, a modifier chord, or a finger or pen (#46).
+    /// press, a modifier chord, or a finger or pen (#46). Not while the list's menu is open,
+    /// either: it acts on the selection, which has to stay what was right-clicked (#935).
     pub(super) fn on_row_pointer_move(
         &mut self,
         ix: usize,
@@ -836,6 +857,7 @@ impl Explorer {
             || self.search.mode
             || self.renaming.is_some()
             || self.marquee.is_some()
+            || self.context_menu.open.is_some()
             || cx.has_active_drag()
             || crate::platform::sys::pointer_is_touch_or_pen()
         {
@@ -896,6 +918,7 @@ impl Explorer {
             || self.search.mode
             || self.renaming.is_some()
             || self.marquee.is_some()
+            || self.context_menu.open.is_some()
             || cx.has_active_drag()
         {
             return;
@@ -909,7 +932,7 @@ impl Explorer {
         }
         self.selection.select_only(&view, ix);
         self.cursor = Some(ix);
-        self.press.narrow_to = None;
+        self.press.on_release = None;
         cx.notify();
     }
 
@@ -939,7 +962,7 @@ impl Explorer {
             // Explorer. Its double-click is two clicks, and the first one already opened the
             // window (#493).
             if !is_double_click(event.click_count()) {
-                self.press.narrow_to = None;
+                self.press.on_release = None;
                 self.press.alt_props_opened = true;
                 self.open_properties(self.menu_targets(), cx);
             }
@@ -949,7 +972,7 @@ impl Explorer {
         {
             return false;
         }
-        self.press.narrow_to = None;
+        self.press.on_release = None;
         let here = (
             self.path_at(ix).map(|(path, _)| path),
             self.current_path().map(Path::to_path_buf),
@@ -972,13 +995,29 @@ impl Explorer {
         true
     }
 
-    /// A click without a drag inside a multi-selection: only item `ix` stays selected.
-    pub(super) fn narrow_selection_to(&mut self, ix: usize) {
-        if self.search.mode {
-            self.search_select_only(ix);
-        } else if let Some(view) = self.view() {
-            self.selection.select_only(&view, ix);
+    /// A press on item `ix` was let go without a drag, the `clicks`th time in a row: does to the
+    /// selection what the press left for now. Whether it changed.
+    pub(super) fn release_selection(&mut self, ix: usize, clicks: usize) -> bool {
+        let Some((_, what)) = self.press.on_release.filter(|(on, _)| *on == ix) else {
+            return false;
+        };
+        match what {
+            OnRelease::Narrow if clicks != 1 => return false,
+            OnRelease::Narrow if self.search.mode => self.search_select_only(ix),
+            OnRelease::Unselect if self.search.mode => self.search_toggle(ix),
+            OnRelease::Narrow => {
+                if let Some(view) = self.view() {
+                    self.selection.select_only(&view, ix);
+                }
+            }
+            OnRelease::Unselect => {
+                if let Some(view) = self.view() {
+                    self.selection.toggle(&view, ix);
+                }
+            }
         }
+        self.press.on_release = None;
+        true
     }
 
     /// Middle click on a folder: a new tab in the background, in front with Ctrl (#591).

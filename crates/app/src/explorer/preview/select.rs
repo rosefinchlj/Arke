@@ -40,16 +40,19 @@ pub(crate) struct Spot {
     pub(crate) offset: usize,
 }
 
-/// A piece of text placed in the last frame.
+/// A piece of text placed in the last frame, or a row of one too long to place whole.
 struct Drawn {
+    /// The piece's whole text
+    whole: SharedString,
+    /// What `layout` lays out: `whole`, or the row of it
     text: SharedString,
     layout: TextLayout,
 }
 
 #[derive(Default)]
 struct State {
-    /// The pieces placed in the last frame, by number.
-    drawn: BTreeMap<usize, Drawn>,
+    /// The pieces placed in the last frame, by number and the offset they were drawn from.
+    drawn: BTreeMap<(usize, usize), Drawn>,
     /// Documents: every piece's text, in order, for copying (a text file's lines are its own).
     texts: Vec<SharedString>,
     /// Where the selection started; `None` without one.
@@ -124,16 +127,29 @@ impl TextSelect {
         text: SharedString,
         layout: TextLayout,
     ) -> impl IntoElement + use<> {
+        self.probe_row(piece, text.clone(), 0, text, layout)
+    }
+
+    /// [`Self::probe`] for a row of a long piece: `row`, from byte `start` of its text `whole`.
+    pub(crate) fn probe_row(
+        &self,
+        piece: usize,
+        whole: SharedString,
+        start: usize,
+        row: SharedString,
+        layout: TextLayout,
+    ) -> impl IntoElement + use<> {
         let select = self.clone();
         // The text element before it in the same parent is placed first, so its layout knows
         // where it is by now.
         canvas(
             move |_, _, _| {
-                select
-                    .0
-                    .borrow_mut()
-                    .drawn
-                    .insert(piece, Drawn { text, layout });
+                let drawn = Drawn {
+                    whole,
+                    text: row,
+                    layout,
+                };
+                select.0.borrow_mut().drawn.insert((piece, start), drawn);
             },
             |_, (), _, _| {},
         )
@@ -146,12 +162,12 @@ impl TextSelect {
     /// The spot at `at`, in the drawn piece there or the nearest one; and that piece's text.
     fn spot_at(&self, at: Point<Pixels>) -> Option<(Spot, SharedString)> {
         let state = self.0.borrow();
-        let (&piece, drawn) = state
+        let (&(piece, start), drawn) = state
             .drawn
             .iter()
             .min_by_key(|(_, drawn)| distance(drawn.layout.bounds(), at))?;
-        let offset = index_at(&drawn.layout, &drawn.text, at);
-        Some((Spot { piece, offset }, drawn.text.clone()))
+        let offset = start + index_at(&drawn.layout, &drawn.text, at);
+        Some((Spot { piece, offset }, drawn.whole.clone()))
     }
 
     /// The left button went down at `at` on the text, the `clicks`th time in a row: a click starts

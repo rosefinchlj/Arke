@@ -11,6 +11,8 @@ const TERMINAL: &str = "{9F156763-7844-4DC4-B2B1-901F640F5155}";
 const SCANNER: &str = "{325C7BE3-E00C-4943-ADC1-2387FD06E08E}";
 const COPILOT: &str = "{CB3B0003-8088-4EDE-8769-8B354AB2FF8C}";
 const EVERY_FILE: &str = "{11111111-2222-3333-4444-555555555555}";
+/// For every file too, but not in the classic menu.
+const LEFT_OUT: &str = "{11111111-2222-3333-4444-66666666666A}";
 
 fn shell_item(id: u32, label: &str, verb: Option<&str>) -> ShellMenuEntry {
     ShellMenuEntry::Item {
@@ -93,9 +95,9 @@ fn count(rows: &[String], label: &str) -> usize {
 }
 
 /// #702, #735: under "More options", Windows' Open in Terminal goes from a folder's menu (Arke
-/// has its own). Windows' "New" stays (Arke's can't make every type Windows' can: a program's
-/// handler, a packaged app's type). Windows' "Open with" goes from a file's menu, which has
-/// Arke's "Open with" submenu (#821), and stays elsewhere.
+/// has its own), also when it comes as a packaged command read on its own (#809), and so does
+/// Windows' "New". Windows' "Open with" goes from a file's menu, which has Arke's "Open with"
+/// submenu (#821), and stays elsewhere.
 #[gpui::test]
 fn windows_rows_arke_has_leave_more_options(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -110,17 +112,42 @@ fn windows_rows_arke_has_leave_more_options(cx: &mut TestAppContext) {
                 shell_item(33, "Choose another app", Some("openas")),
             ],
         ),
-        shell_submenu("Windows New", vec![shell_item(50, "Folder", None)]),
+        shell_submenu(
+            "Windows New",
+            vec![shell_item(50, "Folder", Some("NewFolder"))],
+        ),
     ];
+    let background = r"Directory\Background".to_owned();
+    *shell.packaged_types.lock() = vec![
+        (TERMINAL.into(), vec![background.clone()]),
+        (SCANNER.into(), vec![background]),
+    ];
+    shell.extensions.lock().extend([
+        (
+            MenuHandler::command(TERMINAL),
+            vec![shell_item(1, "Open in Terminal", Some(TERMINAL))],
+        ),
+        (
+            MenuHandler::command(SCANNER),
+            vec![shell_item(1, "Scan with the scanner", Some(SCANNER))],
+        ),
+    ]);
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
 
-    // A folder's empty space: Arke has Open in Terminal; Windows' New stays beside Arke's.
+    // A folder's empty space: Arke has Open in Terminal and New.
     right_click(&view, cx, None);
     wait_whole(&view, cx);
+    wait_until(cx, &view, "both packaged commands", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.parts_read() == 2)
+    });
     let rows = more_options(&view, cx);
+    assert_eq!(count(&rows, "Scan with the scanner"), 1, "{rows:?}");
     assert_eq!(count(&rows, "Open in Terminal"), 0, "{rows:?}");
-    assert_eq!(count(&rows, "Windows New ›"), 1, "{rows:?}");
+    assert_eq!(count(&rows, "Windows New ›"), 0, "{rows:?}");
     assert_eq!(count(&rows, "Open with ›"), 1, "{rows:?}");
     cx.simulate_keystrokes("escape");
 
@@ -335,9 +362,10 @@ fn delete_deletes_while_the_menu_is_open(cx: &mut TestAppContext) {
 
 /// #809, #731: a packaged app's command the classic menu leaves out (a scanner registered for
 /// `.txt`) comes under "More options" once, beside the whole menu, and runs in its own menu; one
-/// the classic menu has too (Terminal) isn't doubled; one registered only for every file (`*`),
-/// which the classic menu brings itself, isn't read on its own, so the menu costs no more; one
-/// blocked for File Explorer (Copilot) is neither read nor shown, from either source.
+/// the classic menu has too (Terminal) isn't doubled; one registered only for every file (`*`)
+/// isn't read on its own when the classic menu brings it, so the menu costs no more, and comes
+/// once when it doesn't (Bitdefender's); one blocked for File Explorer (Copilot) is neither read
+/// nor shown, from either source.
 #[gpui::test]
 fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -346,6 +374,7 @@ fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext
     *shell.extra_menu.lock() = vec![
         shell_item(40, "Open in Terminal", Some(TERMINAL)),
         shell_item(41, "Ask Copilot", Some(COPILOT)),
+        shell_item(42, "For every file", Some(EVERY_FILE)),
     ];
     // As the registry may have it: no braces, lower case.
     *shell.blocked_extensions.lock() = vec![COPILOT.trim_matches(['{', '}']).to_lowercase()];
@@ -354,6 +383,7 @@ fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext
         (TERMINAL.into(), vec![".txt".into(), "Directory".into()]),
         (COPILOT.into(), vec![".txt".into()]),
         (EVERY_FILE.into(), vec!["*".into()]),
+        (LEFT_OUT.into(), vec!["*".into(), "Directory".into()]),
     ];
     shell.extensions.lock().extend([
         (
@@ -372,6 +402,10 @@ fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext
             MenuHandler::command(EVERY_FILE),
             vec![shell_item(1, "For every file", Some(EVERY_FILE))],
         ),
+        (
+            MenuHandler::command(LEFT_OUT),
+            vec![shell_item(1, "Left out", Some(LEFT_OUT))],
+        ),
     ]);
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\p");
     wait_until(cx, &view, "load", loaded(r"C:\p"));
@@ -383,6 +417,12 @@ fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext
             .open
             .as_ref()
             .is_some_and(|m| m.more_options_command("Scan with the scanner").is_some())
+    });
+    wait_until(cx, &view, "the command left out", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.more_options_command("Left out").is_some())
     });
     // Terminal's read on its own too, then left out as the whole menu has it.
     wait_shell_in(cx, "terminal read", || {
@@ -399,7 +439,8 @@ fn packaged_commands_come_once_and_blocked_ones_stay_out(cx: &mut TestAppContext
             .lock()
             .contains(&EVERY_FILE.to_owned())
     );
-    assert_eq!(count(&rows, "For every file"), 0, "{rows:?}");
+    assert_eq!(count(&rows, "For every file"), 1, "{rows:?}");
+    assert_eq!(count(&rows, "Left out"), 1, "{rows:?}");
 
     let scan = view
         .update(cx, |v, _| {

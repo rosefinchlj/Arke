@@ -382,6 +382,13 @@ pub(super) fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
         .then_some(parent)
 }
 
+/// Whether Esc is down now, or was pressed since this was last asked.
+pub fn escape_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: a plain key state query.
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) != 0 }
+}
+
 /// Whether the top-level window under the cursor is another one than `home`: another program's
 /// window on top of Arke (a launcher toolbar, an always-on-top window), or outside Arke
 /// altogether. Windows that ignore the mouse (the drag image) aren't counted.

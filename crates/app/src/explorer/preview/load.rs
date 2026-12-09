@@ -533,13 +533,14 @@ pub(super) fn load(
     }
     if let Some(archive) = archive_kind(&entry.name) {
         let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
-        if archive.needs_path() && arke_core::remote::is_remote(path) {
-            // libarchive opens the file itself, so it can't read from a server.
-            return PreviewData::Nothing;
-        }
-        if archive.needs_path() {
+        let remote = arke_core::remote::is_remote(path);
+        if archive.needs_path() || entry.name.ends_with(".001") {
             // RAR and compressed tars are read by Windows' libarchive, which opens the file (and
-            // any further volumes) itself rather than through `Fs`.
+            // any further volumes) itself rather than through `Fs`, and a split set (`x.7z.001`)
+            // is several files, so neither can be read from a server.
+            if remote {
+                return PreviewData::Nothing;
+            }
             return archive_preview(arke_core::archive::list_path(
                 archive,
                 path,
@@ -550,12 +551,14 @@ pub(super) fn load(
         let Ok(reader) = fs.open(path) else {
             return PreviewData::Nothing;
         };
-        return archive_preview(arke_core::archive::list(
-            archive,
-            reader,
-            ARCHIVE_ITEMS,
-            &decode,
-        ));
+        let listing = arke_core::archive::list(archive, reader, ARCHIVE_ITEMS, &decode);
+        // A zip that spans disks isn't readable from this one file: read it from the disk.
+        return archive_preview(match listing {
+            Err(arke_core::archive::ArchiveError::NotZip { .. }) if !remote => {
+                arke_core::archive::list_path(archive, path, ARCHIVE_ITEMS, &decode)
+            }
+            listing => listing,
+        });
     }
     // A plain gzip file: `.tar.gz` was listed above as an archive.
     if entry.extension() == "gz" {

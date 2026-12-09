@@ -23,6 +23,7 @@ use arke_core::remote::RemoteUrl;
 use arke_core::{Entry, EntryKind};
 use arke_remote::{RemoteError, Remotes, TransferSink};
 use parking_lot::Mutex;
+use rust_i18n::t;
 
 use crate::shell::WindowRef;
 use crate::shell::{
@@ -92,13 +93,14 @@ fn local_size(path: &Path) -> u64 {
     }
 }
 
-/// Copies a local file or folder to `url` (which must not exist yet).
+/// Copies a local file or folder to `url` (which must not exist yet). Whether nothing was left
+/// out: folder links aren't followed, so what they are in must not be deleted after a move.
 fn upload_tree(
     remotes: &Remotes,
     local: &Path,
     url: &RemoteUrl,
     sink: &Sink<'_>,
-) -> Result<(), RemoteError> {
+) -> Result<bool, RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
@@ -108,61 +110,177 @@ fn upload_tree(
             Ok(()) | Err(RemoteError::Exists) => {}
             Err(e) => return Err(e),
         }
+        let mut whole = true;
         for item in std::fs::read_dir(local)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            upload_tree(remotes, &item.path(), &url.join(&name), sink)?;
+            whole &= upload_tree(remotes, &item.path(), &url.join(&name), sink)?;
         }
         sink.item_done();
-        return Ok(());
+        return Ok(whole);
     }
     if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
         // A folder link: skipped rather than followed (it may loop).
-        return Ok(());
+        return Ok(false);
     }
     let mut file = std::fs::File::open(local)?;
     let len = file.metadata()?.len();
     remotes.upload_file(local, url, &mut file, len, sink)?;
     sink.item_done();
-    Ok(())
+    Ok(true)
 }
 
-/// Copies a remote file or folder to `local` (which must not exist yet).
+/// Copies a remote file or folder to `local` (which must not exist yet). Names a server keeps
+/// apart can be one name here (`A.txt` and `a.txt`, `a:b` and `a?b`): each item in a folder gets
+/// a name of its own, so none is written over another. Whether nothing was left out, as for
+/// [`upload_tree`].
 fn download_tree(
     remotes: &Remotes,
     url: &RemoteUrl,
     entry: &Entry,
     local: &Path,
     sink: &Sink<'_>,
-) -> Result<(), RemoteError> {
+) -> Result<bool, RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
+    let mut whole = true;
     match entry.kind {
         EntryKind::Dir => {
             std::fs::create_dir_all(local)?;
+            let mut taken = local_names(local);
             for child in remotes.list(url)? {
                 if child.kind == EntryKind::File {
                     sink.add_total(child.size);
                 }
-                let name = arke_remote::hub::local_name(&child.name);
-                download_tree(
-                    remotes,
-                    &url.join(&child.name),
-                    &child,
-                    &local.join(name),
-                    sink,
-                )?;
+                let place = own_place(&child, local, &mut taken);
+                whole &= download_tree(remotes, &url.join(&child.name), &child, &place, sink)?;
             }
         }
         // A folder link on the server is not followed (it may loop).
-        EntryKind::Link { is_dir: true } => return Ok(()),
+        EntryKind::Link { is_dir: true } => return Ok(false),
         EntryKind::File | EntryKind::Link { is_dir: false } => {
             remotes.download_file(url, local, sink)?;
         }
     }
     sink.item_done();
-    Ok(())
+    Ok(whole)
+}
+
+/// Where the server's `entry` goes in the local folder `dir`: under a Windows name that isn't in
+/// `taken` (lowercase names), which it is added to, and that nothing there has (Windows may hold
+/// two names for one that differ in lowercase).
+fn own_place(entry: &Entry, dir: &Path, taken: &mut HashSet<String>) -> PathBuf {
+    loop {
+        let name = free_name(
+            &arke_remote::hub::local_name(&entry.name),
+            entry.is_dir_like(),
+            taken,
+        );
+        taken.insert(name.to_lowercase());
+        let place = dir.join(name);
+        if std::fs::symlink_metadata(&place).is_err() {
+            return place;
+        }
+    }
+}
+
+/// Copies a remote file or folder to `to` on a server (which must not exist yet), each file
+/// through the local folder `stage`, so every item keeps the name the server gave it. Whether
+/// nothing was left out, as for [`upload_tree`].
+fn copy_between(
+    remotes: &Remotes,
+    from: &RemoteUrl,
+    entry: &Entry,
+    to: &RemoteUrl,
+    stage: &Path,
+    sink: &Sink<'_>,
+) -> Result<bool, RemoteError> {
+    if sink.cancelled() {
+        return Err(RemoteError::Cancelled);
+    }
+    match entry.kind {
+        EntryKind::Dir => {
+            match remotes.mkdir(to) {
+                Ok(()) | Err(RemoteError::Exists) => {}
+                Err(e) => return Err(e),
+            }
+            let mut whole = true;
+            for child in remotes.list(from)? {
+                if child.kind == EntryKind::File {
+                    sink.add_total(child.size);
+                }
+                let (from, to) = (from.join(&child.name), to.join(&child.name));
+                whole &= copy_between(remotes, &from, &child, &to, stage, sink)?;
+            }
+            sink.item_done();
+            Ok(whole)
+        }
+        // Not followed (it may loop).
+        EntryKind::Link { is_dir: true } => Ok(false),
+        EntryKind::File | EntryKind::Link { is_dir: false } => {
+            let local = stage.join("file");
+            remotes.download_file(from, &local, sink)?;
+            let whole = upload_tree(remotes, &local, to, sink)?;
+            std::fs::remove_file(&local)?;
+            Ok(whole)
+        }
+    }
+}
+
+/// A name beside `url` nothing else uses, for something on its way in or out.
+fn beside(url: &RemoteUrl, what: &str) -> Result<RemoteUrl, RemoteError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let folder = url.parent().ok_or(RemoteError::NotFound)?;
+    Ok(folder.join(&format!("arke-{what}-{stamp}-{n}.tmp")))
+}
+
+/// Puts `new`, already on the server, in the place of what is at `url`. That is renamed out of
+/// the way first and deleted last, and put back if `new` can't take its place.
+fn swap_in(remotes: &Remotes, new: &RemoteUrl, url: &RemoteUrl) -> Result<(), RemoteError> {
+    let old = beside(url, "old")?;
+    remotes.rename(url, &old)?;
+    if let Err(e) = remotes.rename(new, url) {
+        if let Err(back) = remotes.rename(&old, url) {
+            log::error!("{url} could not be put back, it is now {old}: {back}");
+        }
+        return Err(e);
+    }
+    // Not stopped by a cancel: half of the old folder would stay under its odd name.
+    remotes.delete(&old, &arke_remote::hub::NoProgress)
+}
+
+/// Writes to `url` with `put`; with something there to replace (`replace`), to a name beside it
+/// first, so a transfer that fails or is cancelled leaves the old one as it was.
+fn put_remote(
+    remotes: &Remotes,
+    url: &RemoteUrl,
+    replace: bool,
+    put: impl FnOnce(&RemoteUrl) -> Result<bool, RemoteError>,
+) -> Result<bool, RemoteError> {
+    if !replace {
+        return put(url);
+    }
+    let part = beside(url, "new")?;
+    let result = put(&part).and_then(|whole| swap_in(remotes, &part, url).map(|()| whole));
+    if result.is_err() {
+        // Nothing there any more when it took its place.
+        let _ = remotes.delete(&part, &arke_remote::hub::NoProgress);
+    }
+    result
+}
+
+/// A moved item whose original stays: folder links in it weren't copied.
+fn kept_for_links(source: &Path) -> ItemFailure {
+    ItemFailure::new(
+        source.to_path_buf(),
+        FailReason::Other,
+        t!("error.links_not_copied").into_owned(),
+    )
 }
 
 /// Lowercase names already in a local folder.
@@ -448,6 +566,7 @@ pub(crate) fn stage_local_copies(
     let progress = OpProgress::default();
     let sink = Sink(&progress);
     let mut staged = StageGuard(None);
+    let mut taken = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
         let Some(url) = remote(path) else {
@@ -465,7 +584,7 @@ pub(crate) fn stage_local_copies(
             staged.0 = Some(d.clone());
             d
         };
-        let local = dir.join(arke_remote::hub::local_name(&entry.name));
+        let local = own_place(&entry, &dir, &mut taken);
         download_tree(remotes, &url, &entry, &local, &sink)?;
         if progress.bytes.load(Ordering::Relaxed) > max {
             return Err(RemoteError::TooLarge);
@@ -930,21 +1049,24 @@ impl RemoteShell {
             match (remote(&item.source), to_server, entry) {
                 (None, Some(folder), _) => {
                     let url = folder.join(&name);
-                    if replacing && found.is_some() {
-                        remotes.delete(&url, &sink)?;
-                    }
-                    upload_tree(remotes, &item.source, &url, &sink)?;
-                    if is_move {
+                    let whole = put_remote(remotes, &url, replacing && found.is_some(), |to| {
+                        upload_tree(remotes, &item.source, to, &sink)
+                    })?;
+                    if is_move && whole {
                         moved_local.push(item.source.clone());
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 (Some(from), Some(folder), Some(entry)) => {
                     let url = folder.join(&name);
-                    if replacing && found.is_some() {
-                        remotes.delete(&url, &sink)?;
-                    }
+                    let replace = replacing && found.is_some();
                     if is_move && from.same_origin(&folder) {
-                        remotes.rename(&from, &url)?;
+                        if replace {
+                            swap_in(remotes, &from, &url)?;
+                        } else {
+                            remotes.rename(&from, &url)?;
+                        }
                         sink.item_done();
                         continue;
                     }
@@ -952,20 +1074,24 @@ impl RemoteShell {
                     // through a local staging folder.
                     let stage = stage_dir(remotes)?;
                     let cleanup = StageGuard(Some(stage.clone()));
-                    let local = stage.join(arke_remote::hub::local_name(&entry.name));
-                    let result = download_tree(remotes, &from, &entry, &local, &sink)
-                        .and_then(|()| upload_tree(remotes, &local, &url, &sink));
+                    let result = put_remote(remotes, &url, replace, |to| {
+                        copy_between(remotes, &from, &entry, to, &stage, &sink)
+                    });
                     drop(cleanup);
-                    result?;
-                    if is_move {
+                    let whole = result?;
+                    if is_move && whole {
                         remotes.delete(&from, &sink)?;
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 (Some(from), None, Some(entry)) => {
-                    // Replacing a file here writes over it (only once it is checked above).
-                    download_tree(remotes, &from, &entry, &target, &sink)?;
-                    if is_move {
+                    // A file here is replaced once the new one is complete (`download_file`).
+                    let whole = download_tree(remotes, &from, &entry, &target, &sink)?;
+                    if is_move && whole {
                         remotes.delete(&from, &sink)?;
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 // From here to here goes through the shell (`local`); a remote item that
@@ -1135,6 +1261,9 @@ impl Shell for RemoteShell {
     ) -> Result<DragOutEnd, ShellError> {
         self.inner.drag_out_remote(items, image, after_lost_press)
     }
+    fn escape_pressed(&self) -> bool {
+        self.inner.escape_pressed()
+    }
     fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
         self.inner.covered_at_cursor(owner)
     }
@@ -1288,6 +1417,9 @@ impl Shell for RemoteShell {
             return Ok(None);
         }
         self.inner.video_thumbnail(path, max_side)
+    }
+    fn device_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        remote(path).map_or(Ok(None), |url| Ok(self.remotes.thumbnail(&url)?))
     }
     fn media_details(
         &self,
@@ -1728,7 +1860,7 @@ pub(crate) fn refresh_phones(remotes: Arc<Remotes>, cx: &mut gpui::App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arke_remote::testing_mtp::{FakeDevices, Node};
 
@@ -1764,6 +1896,117 @@ mod tests {
 
     fn entries(dir: &Path) -> usize {
         std::fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+
+    /// The test SFTP server on `root`, signed in to: its address and the hub.
+    pub(crate) fn server(root: &Path, cache: &Path) -> (RemoteUrl, Arc<Remotes>) {
+        use arke_remote::testing::{PASSWORD, USER, serve_sftp};
+        let port = serve_sftp(root.to_path_buf(), 5);
+        let remotes = test_remotes_with(Arc::new(arke_remote::mtp::NoDevices), cache.to_path_buf());
+        let url =
+            RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+        match remotes.list(&url) {
+            Err(RemoteError::HostKeyUnknown(key)) => remotes.trust(&key).unwrap(),
+            other => panic!("expected an unknown host key, got {other:?}"),
+        }
+        remotes.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+        (url, remotes)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Names a server keeps apart that are one name on Windows: every file arrives, under a name
+    /// of its own.
+    #[test]
+    fn names_that_are_one_on_windows_all_arrive() {
+        let devices = Arc::new(FakeDevices::default());
+        let files: [(&str, &[u8]); 6] = [
+            ("A.txt", b"1"),
+            ("a.txt", b"2"),
+            ("a:b", b"3"),
+            ("a?b", b"4"),
+            ("end", b"5"),
+            ("end.", b"6"),
+        ];
+        devices.plug(
+            "phone",
+            "Phone",
+            Node::folder([("Dir", Node::folder(files.map(|(n, b)| (n, Node::file(b)))))]),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let remotes = test_remotes_with(
+            devices as Arc<dyn arke_remote::mtp::Portable>,
+            tmp.path().join("cache"),
+        );
+        let url = RemoteUrl::from_path(Path::new("mtp://phone/Dir")).unwrap();
+        let entry = remotes.stat(&url).unwrap();
+        let local = tmp.path().join("Dir");
+        let progress = OpProgress::default();
+        assert!(download_tree(&remotes, &url, &entry, &local, &Sink(&progress)).unwrap());
+        let mut bodies: Vec<Vec<u8>> = names(&local)
+            .iter()
+            .map(|n| std::fs::read(local.join(n)).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, [b"1", b"2", b"3", b"4", b"5", b"6"]);
+    }
+
+    /// Replacing on a server or here keeps the old file until the new one is complete: a transfer
+    /// that fails leaves it as it was, and nothing beside it.
+    #[test]
+    fn a_failed_replace_keeps_the_old_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        std::fs::write(root.join("b.txt"), "other").unwrap();
+        let (url, remotes) = server(&root, &tmp.path().join("cache"));
+        let a = url.join("a.txt");
+        let write = |to: &RemoteUrl, text: &str| {
+            let mut bytes = text.as_bytes();
+            let len = bytes.len() as u64;
+            remotes.upload_file(Path::new(""), to, &mut bytes, len, &arke_remote::NoProgress)
+        };
+        let failed = put_remote(&remotes, &a, true, |to| {
+            write(to, "half")?;
+            Err(RemoteError::Cancelled)
+        });
+        assert!(matches!(failed, Err(RemoteError::Cancelled)), "{failed:?}");
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"old");
+        assert_eq!(names(&root), ["a.txt", "b.txt"]);
+
+        assert!(put_remote(&remotes, &a, true, |to| write(to, "new").map(|()| true)).unwrap());
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"new");
+        assert_eq!(names(&root), ["a.txt", "b.txt"]);
+
+        // A move on the server: what isn't there to take its place leaves it.
+        assert!(swap_in(&remotes, &url.join("gone.txt"), &a).is_err());
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"new");
+        swap_in(&remotes, &url.join("b.txt"), &a).unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"other");
+        assert_eq!(names(&root), ["a.txt"]);
+
+        // Downloading over a file here.
+        let here = tmp.path().join("here");
+        std::fs::create_dir(&here).unwrap();
+        let dest = here.join("a.txt");
+        std::fs::write(&dest, "mine").unwrap();
+        let gone = remotes.download_file(&url.join("gone.txt"), &dest, &arke_remote::NoProgress);
+        assert!(gone.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"mine");
+        assert_eq!(names(&here), ["a.txt"]);
+        remotes
+            .download_file(&a, &dest, &arke_remote::NoProgress)
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"other");
+        assert_eq!(names(&here), ["a.txt"]);
     }
 
     /// A staging that fails partway, or goes over the limit, deletes its folder again (#529).
