@@ -1057,6 +1057,9 @@ pub(crate) struct Settings {
     pub(crate) nav_scope: NavScope,
     /// A two-finger swipe left or right on a precision touchpad goes back or forward (#70).
     pub(crate) swipe_nav: bool,
+    /// Right-button mouse gestures on empty list space: left/right go through history, up opens
+    /// the parent folder and down refreshes (`explorer/mouse_gestures.rs`).
+    pub(crate) mouse_gestures: bool,
     /// Same-drive Recycle Bin moves done directly instead of through the Windows
     /// engine (`platform/src/windows/fast_recycle.rs`).
     pub(crate) fast_recycle: bool,
@@ -1315,6 +1318,7 @@ impl Default for Settings {
             single_window: true,
             nav_scope: NavScope::AcrossTabs,
             swipe_nav: true,
+            mouse_gestures: false,
             fast_recycle: true,
             fast_copy: true,
             language: Language::default(),
@@ -3049,6 +3053,10 @@ mod tests {
         assert!(
             !old.open_folders_in_arke,
             "taking over Explorer is opt-in, never on by default"
+        );
+        assert!(
+            !old.mouse_gestures,
+            "mouse gestures are opt-in and never turn on by themselves"
         );
         // `--restore-explorer` flips only that switch in the file.
         std::fs::write(

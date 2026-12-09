@@ -786,6 +786,15 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["touchpad", "gesture"])
     .holds(on_off!(swipe_nav)),
     Row::new(
+        (P::Browsing, G::Clicking, 75),
+        "mouse-gestures",
+        "settings.mouse_gestures",
+        files::mouse_gestures,
+    )
+    .sub()
+    .words(&["mouse", "right", "gesture", "back", "forward"])
+    .holds(on_off!(mouse_gestures)),
+    Row::new(
         (P::Browsing, G::Clicking, 80),
         "preview",
         "settings.preview",

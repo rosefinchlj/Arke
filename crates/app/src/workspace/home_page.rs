@@ -125,6 +125,12 @@ impl Workspace {
         self.home_here().is_some()
     }
 
+    /// The open Home page, for tests.
+    #[cfg(test)]
+    pub(crate) fn home_page_for_test(&self) -> Option<Entity<HomePage>> {
+        self.home_here().map(|p| p.view.clone())
+    }
+
     /// Removes the Home page the active tab shows and returns it.
     pub(super) fn take_home_here(&mut self) -> Option<HomeView> {
         let ix = self.pages.homes.iter().position(|p| self.shows(&p.owner))?;

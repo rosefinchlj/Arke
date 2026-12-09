@@ -22,9 +22,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle,
-    SharedString, Stateful, Window, actions, canvas, div, point, prelude::*, px, svg,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Window, actions, canvas,
+    div, point, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
@@ -34,6 +35,9 @@ use arke_core::format::format_size;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::drop_policy::Role;
+use crate::explorer::mouse_gestures::{
+    GestureAction, RightGesture, Verdict, gesture_card, invalid_gesture_card, trail_path,
+};
 use crate::explorer::scope::Scope;
 use crate::explorer::{DropPlace, TakesDrops as _, kind_icon, spawn_thread};
 use crate::key_reorder::KeyMove;
@@ -501,6 +505,9 @@ pub(crate) struct HomePage {
     /// Where the favorite card under the ring was just moved with the keyboard, as screen
     /// readers are told it ("2 of 6", #836), until the ring moves.
     said: Option<String>,
+    /// A right press on the page's blank space that may become a mouse gesture
+    /// (`explorer/mouse_gestures.rs`, the same as on the file list).
+    pub(crate) right_gesture: Option<RightGesture>,
 }
 
 impl EventEmitter<HomeEvent> for HomePage {}
@@ -656,6 +663,7 @@ impl HomePage {
             drop_tab: None,
             cards_origin: None,
             said: None,
+            right_gesture: None,
         };
         this.reload(cx);
         this
@@ -673,6 +681,149 @@ impl HomePage {
             cx.emit(HomeEvent::MoveFavorite { path, to });
         }
         cx.notify();
+    }
+
+    /// A right press on the page's blank space: with mouse gestures on it may become one, as on
+    /// the file list. The cards stop their right press on its way up, so only blank space starts
+    /// a gesture here; there is no blank-space menu on Home to delay.
+    fn begin_right_gesture(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !SettingsStore::global(cx).read(cx).settings.mouse_gestures || cx.has_active_drag() {
+            return;
+        }
+        self.right_gesture = Some(RightGesture::new(event.position, event.modifiers.shift));
+        // No focus grab: Home has no blank-space menu needing the keyboard, and taking the focus
+        // would put the page into keyboard mode (the ring) for a mouse gesture.
+        window.prevent_default();
+        cx.notify();
+    }
+
+    fn right_gesture_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(gesture) = self.right_gesture.as_mut() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Right) {
+            self.right_gesture = None;
+            cx.notify();
+            return;
+        }
+        gesture.observe(event.position, cx.drag_threshold());
+        cx.notify();
+    }
+
+    fn right_gesture_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut gesture) = self.right_gesture.take() else {
+            return;
+        };
+        if event.button != MouseButton::Right || crate::press_guard::is_cancel(event) {
+            cx.notify();
+            return;
+        }
+        gesture.observe(event.position, cx.drag_threshold());
+        // As on the file list, a release outside the window completes the gesture: downward
+        // drags leave the window long before the button is let go.
+        if let Some(action) = gesture.action() {
+            match action {
+                // Back, forward, up and the tab actions run through the workspace, as the
+                // toolbar's buttons do. Down (into a folder) has no selection to follow here.
+                GestureAction::Back => {
+                    window.dispatch_action(Box::new(crate::explorer::GoBack), cx);
+                }
+                GestureAction::Forward => {
+                    window.dispatch_action(Box::new(crate::explorer::GoForward), cx);
+                }
+                GestureAction::Up => {
+                    window.dispatch_action(Box::new(crate::explorer::GoUp), cx);
+                }
+                GestureAction::Refresh => self.reload(cx),
+                GestureAction::CloseTab => {
+                    window.dispatch_action(Box::new(crate::workspace::CloseTab), cx);
+                }
+                GestureAction::ReopenTab => {
+                    window.dispatch_action(Box::new(crate::workspace::ReopenClosedTab), cx);
+                }
+                GestureAction::Into => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// The layer over the page that hears the gesture's moves and release, and draws its trail
+    /// and action card. It sits outside the scrolling page, so the card centres on what is
+    /// visible and the trail does not scroll.
+    fn render_right_gesture(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(gesture) = self.right_gesture.clone() else {
+            return Vec::new();
+        };
+        let verdict = gesture.verdict();
+        let trail = gesture.trail.clone();
+        let engaged = gesture.engaged;
+        let current = gesture.current;
+
+        let this = cx.entity();
+        let layer = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let on_move = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    on_move.update(cx, |this, cx| this.right_gesture_move(e, cx));
+                });
+                let on_up = this.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || e.button != MouseButton::Right {
+                        return;
+                    }
+                    on_up.update(cx, |this, cx| this.right_gesture_up(e, window, cx));
+                });
+                let on_down = this;
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || e.button == MouseButton::Right {
+                        return;
+                    }
+                    on_down.update(cx, |this, cx| {
+                        if this.right_gesture.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                });
+
+                if engaged && trail.len() > 1
+                    && let Some(path) = trail_path(&trail, current)
+                {
+                    window.paint_path(path, theme::signal());
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element();
+
+        let mut layers = vec![layer];
+        if engaged {
+            match verdict {
+                // Down into a folder needs a selection, which Home has none of.
+                Verdict::Action(GestureAction::Into) | Verdict::Invalid => {
+                    layers.push(invalid_gesture_card());
+                }
+                Verdict::Action(action) => layers.push(gesture_card(action)),
+                Verdict::Pending => {}
+            }
+        }
+        layers
     }
 
     /// The tab the page covers: files dropped on a favorite card are moved or copied by its
@@ -1017,6 +1168,8 @@ impl HomePage {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                        // A card's menu is not the page's blank-space mouse gesture.
+                        cx.stop_propagation();
                         cx.emit(HomeEvent::FileMenu {
                             path: menu_path.clone(),
                             position: e.position,
@@ -1200,6 +1353,8 @@ impl HomePage {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                // A card's menu is not the page's blank-space mouse gesture.
+                cx.stop_propagation();
                 cx.emit(HomeEvent::FavoriteMenu {
                     path: menu_path.clone(),
                     position: e.position,
@@ -1353,6 +1508,8 @@ impl HomePage {
                 el.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                        // A card's menu is not the page's blank-space mouse gesture.
+                        cx.stop_propagation();
                         cx.emit(HomeEvent::PlaceMenu {
                             path: path.clone(),
                             position: e.position,
@@ -1984,7 +2141,17 @@ impl Render for HomePage {
                 window.request_animation_frame();
             }
         }
-        page
+        // The gesture layer is outside the scrolling page: the trail and the centred card stay
+        // where the pointer is, whatever the page's scroll position.
+        div()
+            .relative()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::begin_right_gesture),
+            )
+            .child(page)
+            .children(self.render_right_gesture(cx))
     }
 }
 

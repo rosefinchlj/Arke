@@ -1519,6 +1519,9 @@ impl Explorer {
                 }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_list_right_down))
+            // A quick blank right click can be released before the gesture layer is first drawn;
+            // the list itself still finishes it, where the press started.
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::right_gesture_up))
             .when_some(self.current_path().map(Path::to_path_buf), |d, here| {
                 accept_drops_into(d, here, cx)
             })
@@ -1562,6 +1565,7 @@ impl Explorer {
             }))
             .child(body)
             .children(self.render_marquee(cx))
+            .children(self.render_right_gesture(cx))
             // A drag resting near the top or bottom scrolls the list.
             .children(super::super::dnd::edge_scroller(
                 self.marquee_list().0.borrow().base_handle.clone(),

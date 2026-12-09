@@ -461,6 +461,10 @@ impl Explorer {
 
     /// Esc: clears the filter first, then the selection.
     pub(super) fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.right_gesture.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.close_view_options(cx) || self.close_sort_options(cx) || self.close_photo_jump(cx) {
             return;
         }

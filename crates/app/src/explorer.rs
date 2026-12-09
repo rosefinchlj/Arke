@@ -51,6 +51,7 @@ mod list_ime;
 mod localized_names;
 mod markdown_view;
 mod marquee;
+pub(crate) mod mouse_gestures;
 mod navigation;
 mod op_view;
 pub(crate) mod ops;
@@ -885,6 +886,10 @@ pub(crate) struct Explorer {
     pub(crate) pending_drop: Option<PendingDrop>,
     /// Right button down on an item, not yet a drag (see `explorer/dnd.rs`).
     pub(crate) right_press: Option<dnd::RightPress>,
+    /// Right button down on empty list space, which may be a mouse gesture
+    /// (`explorer/mouse_gestures.rs`). Separate from `right_press` on purpose: this never starts
+    /// a file drag.
+    right_gesture: Option<mouse_gestures::RightGesture>,
     /// The list's sections: which are collapsed, and their layouts (`groups.rs` keeps them).
     sections: groups::Sections,
     /// What the list's order was made with and the sort running now (`ensure_sorted`).
@@ -1230,6 +1235,7 @@ impl Explorer {
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.close_quick_look(cx);
+                    this.cancel_right_gesture(cx);
                 }
             }),
         ];
@@ -1245,6 +1251,7 @@ impl Explorer {
         window.focus(&list_focus, cx);
         // A composition in the list ends with its keyboard (a click elsewhere).
         subscriptions.push(cx.on_blur(&list_focus, window, |this, _window, cx| {
+            this.cancel_right_gesture(cx);
             if this.list_ime.clear() {
                 cx.notify();
             }
@@ -1282,6 +1289,7 @@ impl Explorer {
             column_view: columns::ColumnView::new(),
             pending_drop: None,
             right_press: None,
+            right_gesture: None,
             sections: groups::Sections::new(),
             resort: Resort::default(),
             hidden_count: 0,

@@ -67,6 +67,11 @@ impl Explorer {
         if self.renaming.is_some() || self.model.is_none() {
             return;
         }
+        // With mouse gestures on, a press on empty space may become one; the folder menu then
+        // opens on release instead.
+        if self.begin_right_gesture(event, window, cx) {
+            return;
+        }
         if !self.search.mode {
             self.selection.clear();
         }
@@ -158,7 +163,7 @@ impl Explorer {
         self.open_context_menu_with(position, extended, window, cx);
     }
 
-    fn open_context_menu_with(
+    pub(in crate::explorer) fn open_context_menu_with(
         &mut self,
         position: Point<Pixels>,
         extended: bool,

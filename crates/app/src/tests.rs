@@ -66,6 +66,7 @@ mod menu_content;
 mod menu_customize;
 mod menu_parts;
 mod motion;
+mod mouse_gestures;
 mod notice_timeout;
 mod open_many;
 mod ops_panel;

@@ -218,6 +218,7 @@ fn every_page_is_searched(cx: &mut TestAppContext) {
                 "settings.double_click_up",
                 "settings.nav_scope",
                 "settings.swipe_nav",
+                "settings.mouse_gestures",
                 "settings.preview",
                 "settings.default_view",
                 "settings.sort_by",

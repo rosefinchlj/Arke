@@ -203,6 +203,13 @@ on_off_line!(
     "swipe-nav",
     swipe_nav
 );
+on_off_line!(
+    mouse_gestures,
+    t!("settings.mouse_gestures"),
+    Some(t!("settings.mouse_gestures_desc")),
+    "mouse-gestures",
+    mouse_gestures
+);
 on_off_row!(
     preview_pane,
     Icon::Preview,

@@ -40,6 +40,7 @@ icons![
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
+    ArrowDown => "arrow-down",
     Refresh => "refresh",
     Bolt => "bolt",
     ChevronRight => "chevron-right",

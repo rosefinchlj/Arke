@@ -150,6 +150,95 @@ nav.refresh:
   ru: "Обновить (F5)"
   fr: "Actualiser (F5)"
   ko: "새로 고침 (F5)"
+# ─── Mouse gesture cards (`explorer/mouse_gestures.rs`): the action's name, no shortcut.
+gesture.back:
+  en: Back
+  zh-TW: 返回
+  zh-CN: 后退
+  de: Zurück
+  es: Atrás
+  pt-BR: Voltar
+  ja: 戻る
+  ru: "Назад"
+  fr: "Précédent"
+  ko: "뒤로"
+gesture.forward:
+  en: Forward
+  zh-TW: 前進
+  zh-CN: 前进
+  de: Vorwärts
+  es: Adelante
+  pt-BR: Avançar
+  ja: 進む
+  ru: "Вперед"
+  fr: "Suivant"
+  ko: "앞으로"
+gesture.up:
+  en: Up
+  zh-TW: 上一層
+  zh-CN: 上一级
+  de: Nach oben
+  es: Subir
+  pt-BR: Acima
+  ja: 上へ
+  ru: "Вверх"
+  fr: "Monter d'un niveau"
+  ko: "위로"
+gesture.into:
+  en: Open folder
+  zh-TW: 進入資料夾
+  zh-CN: 进入文件夹
+  de: Ordner öffnen
+  es: Abrir carpeta
+  pt-BR: Abrir pasta
+  ja: フォルダーを開く
+  ru: "Открыть папку"
+  fr: "Ouvrir le dossier"
+  ko: "폴더 열기"
+gesture.refresh:
+  en: Refresh
+  zh-TW: 重新整理
+  zh-CN: 刷新
+  de: Aktualisieren
+  es: Actualizar
+  pt-BR: Atualizar
+  ja: 最新の情報に更新
+  ru: "Обновить"
+  fr: "Actualiser"
+  ko: "새로 고침"
+gesture.close_tab:
+  en: Close tab
+  zh-TW: 關閉分頁
+  zh-CN: 关闭标签页
+  de: Tab schließen
+  es: Cerrar pestaña
+  pt-BR: Fechar guia
+  ja: タブを閉じる
+  ru: "Закрыть вкладку"
+  fr: "Fermer l'onglet"
+  ko: "탭 닫기"
+gesture.reopen_tab:
+  en: Reopen closed tab
+  zh-TW: 重新開啟已關閉的分頁
+  zh-CN: 重新打开已关闭的标签页
+  de: Geschlossenen Tab erneut öffnen
+  es: Reabrir pestaña cerrada
+  pt-BR: Reabrir guia fechada
+  ja: 閉じたタブを開き直す
+  ru: "Открыть закрытую вкладку заново"
+  fr: "Rouvrir l'onglet fermé"
+  ko: "닫은 탭 다시 열기"
+gesture.invalid:
+  en: Not a gesture
+  zh-TW: 無效手勢
+  zh-CN: 无效手势
+  de: Keine Geste
+  es: Gesto no válido
+  pt-BR: Gesto inválido
+  ja: 無効なジェスチャー
+  ru: "Недействительный жест"
+  fr: "Geste non valide"
+  ko: "유효하지 않은 제스처"
 path.placeholder:
   en: Type a path, e.g. C:\Windows or %USERPROFILE%
   zh-TW: 輸入路徑，例如 C:\Windows 或 %USERPROFILE%
