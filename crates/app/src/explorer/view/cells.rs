@@ -202,6 +202,8 @@ pub(super) fn name_cell(
                         d.on_mouse_down(MouseButton::Left, press)
                     }),
             )
+            // An encrypted file's lock follows its name, so a name cut short doesn't cut it off.
+            .children(super::lock_badge::after_name(entry))
             .into_any_element(),
     }
 }
@@ -247,10 +249,21 @@ pub(crate) fn entry_visual(
     icon_size: Pixels,
     scale: f32,
 ) -> AnyElement {
+    // An encrypted file wears the lock over a corner of a large icon (the Icons view); list
+    // rows show it after its name. The icon's size: a thumbnail's, else the icon's.
+    let dlp_side = entry.is_dlp().then(|| match &image {
+        Some(image) if !is_system_icon_image(image.size(0).width.0, icon_size, scale) => image_size,
+        _ => icon_size,
+    });
     let visual = plain_visual(entry, image, image_size, icon_size, scale);
     if entry.is_link() {
         // Symlinks and junctions get Explorer's shortcut arrow.
         return super::super::details::with_link_badge(visual, icon_size);
+    }
+    if let Some(side) = dlp_side
+        && side >= theme::icon() * 2.5
+    {
+        return super::lock_badge::over_icon(visual, side);
     }
     visual
 }

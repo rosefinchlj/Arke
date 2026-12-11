@@ -175,6 +175,11 @@ icons![
     Info => "info",
     // What only administrators may change (#586)
     Lock => "lock",
+    // The lock badge over a DLP-encrypted file's icon: the padlock and an outline drawn a
+    // whole pixel outside it (see `explorer::view::lock_badge`), a solid shape that reads
+    // when small
+    LockBadge => "lock-badge",
+    LockBadgeOutline => "lock-badge-outline",
     // The UAC shield on what runs as administrator, as Windows marks it (#586): a light edge,
     // then its blue and gold quarters (see `components::uac_shield`)
     UacShieldBase => "uac-shield-base",

@@ -26,6 +26,9 @@ pub struct Entry {
     /// The name File Explorer shows for a folder whose `desktop.ini` names it (#370), such as
     /// "文件" for Documents; it sorts, filters and jumps by that name. Paths use [`Self::name`].
     pub shown: Option<Arc<str>>,
+    /// Encrypted by DLP (see [`crate::dlp`]): an encrypted file that keeps its name. Found
+    /// while listing on Windows; other sources leave it `false`.
+    pub dlp_container: bool,
 }
 
 /// What an [`Entry`] is.
@@ -149,6 +152,7 @@ impl Entry {
             attributes,
             collation: OnceLock::new(),
             shown: None,
+            dlp_container: false,
         }
     }
 

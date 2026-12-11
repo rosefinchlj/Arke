@@ -772,6 +772,91 @@ fn songs_show_their_cover_and_videos_a_play_mark(cx: &mut TestAppContext) {
     );
 }
 
+/// A DLP-encrypted file (see `arke_core::dlp`) has a lock after its name, in its own row;
+/// the plain file listed above it has none. In the Icons view the lock is over the tile's
+/// bottom-right corner, above its label.
+#[gpui::test]
+fn dlp_encrypted_files_wear_a_lock_badge(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut secret = file("b-report.xlsx", 20480);
+    secret.dlp_container = true;
+    fs.insert_dir(r"C:\dlp", vec![file("a-plain.txt", 100), secret]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\dlp");
+    wait_until(cx, &view, "load", loaded(r"C:\dlp"));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let badge = cx
+        .debug_bounds("dlp-lock-badge")
+        .expect("the lock after the encrypted file's name");
+    let name = cx
+        .debug_bounds("name:b-report.xlsx")
+        .expect("the encrypted file's name");
+    let above = cx
+        .debug_bounds("name:a-plain.txt")
+        .expect("the plain file's name");
+    assert!(
+        badge.origin.x >= name.origin.x + name.size.width
+            && badge.origin.y >= name.origin.y
+            && badge.origin.y + badge.size.height
+                <= name.origin.y + name.size.height + gpui::px(1.),
+        "the lock follows the encrypted file's name: {badge:?} {name:?}"
+    );
+    assert!(
+        badge.origin.y >= above.origin.y + above.size.height,
+        "the plain file listed above it has no lock: {badge:?} {above:?}"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-1");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let badge = cx
+        .debug_bounds("dlp-lock-badge")
+        .expect("the lock on the encrypted file's tile");
+    let label = cx
+        .debug_bounds("name:b-report.xlsx")
+        .expect("the encrypted file's label");
+    assert!(
+        badge.origin.y + badge.size.height <= label.origin.y + gpui::px(1.)
+            && badge.origin.x >= label.origin.x
+            && badge.origin.x + badge.size.width <= label.origin.x + label.size.width,
+        "the lock is over the tile's icon, above its label: {badge:?} {label:?}"
+    );
+}
+
+/// Plain files wear no lock badge, whatever they are named, in either view.
+#[gpui::test]
+fn plain_files_wear_no_lock_badge(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\plain",
+        vec![file("report.xlsx", 20480), file("Report.xlsx.IPGSD", 24576)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\plain");
+    wait_until(cx, &view, "load", loaded(r"C:\plain"));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("name:report.xlsx").is_some());
+    assert!(
+        cx.debug_bounds("dlp-lock-badge").is_none(),
+        "no encrypted file, no lock"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-1");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("dlp-lock-badge").is_none(),
+        "no encrypted file, no lock in the Icons view either"
+    );
+}
+
 /// Folders customized in File Explorer show their own icon (#274), from the file their
 /// `desktop.ini` names: at the list icon's size in Details, at the tile's in large icons (the
 /// largest frame of an `.ico`). Only folders Windows reads a `desktop.ini` for (read-only or

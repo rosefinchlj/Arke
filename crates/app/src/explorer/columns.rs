@@ -459,6 +459,8 @@ impl Explorer {
                             .truncate()
                             .child(shown),
                     )
+                    // An encrypted file's lock follows its name.
+                    .children(super::view::lock_badge::after_name(entry))
                     .when(is_dir, |d| d.child(chevron()))
                     // A folder here takes drops like a folder row in the list.
                     .when_some(drop_to, |d, dest| accept_drops(d, dest, Role::Column, true, &me))

@@ -893,6 +893,8 @@ pub(crate) fn read_dir(dir: &Path) -> Option<io::Result<crate::fs::DirIter>> {
         Ok(find) => Some(Ok(Box::new(FindEntries {
             find: Some(Find(find)),
             first: Some(data),
+            dir: dir.to_path_buf(),
+            dlp_check: !is_network(dir),
         }))),
         Err(err) => match find_failure(win32_code(&err)) {
             // Nothing matched, as for the root of an empty drive (which has no `.`): std lists
@@ -997,6 +999,11 @@ struct FindEntries {
     find: Option<Find>,
     /// What `FindFirstFileExW` returned, not handed out yet.
     first: Option<WIN32_FIND_DATAW>,
+    /// The folder being listed: where to look for DLP containers.
+    dir: PathBuf,
+    /// Whether to look for DLP-encrypted files while listing (see [`crate::dlp`]): local
+    /// drives only, a file server would pay a round trip per file opened.
+    dlp_check: bool,
 }
 
 // SAFETY: a find handle may be used from any thread, one at a time (the iterator is not Sync).
@@ -1020,7 +1027,18 @@ impl Iterator for FindEntries {
                 }
                 data
             };
-            if let Some(entry) = entry_of(&data) {
+            if let Some(mut entry) = entry_of(&data) {
+                if self.dlp_check
+                    && !entry.is_dir_like()
+                    && !entry.is_link()
+                    && !entry.is_cloud_placeholder()
+                    && !entry.is_system()
+                {
+                    // An encrypted file keeps its name; only its content tells (see `dlp`).
+                    // The size prefilter keeps the header read for about one file in 4096.
+                    entry.dlp_container =
+                        crate::dlp::encrypted_in_place(&self.dir, &entry.name, entry.size);
+                }
                 return Some(Ok(entry));
             }
         }
