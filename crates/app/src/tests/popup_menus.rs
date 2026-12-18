@@ -185,6 +185,51 @@ fn the_menu_closes_when_the_window_goes_to_the_background_or_moves(cx: &mut Test
     assert!(popups(cx).is_empty());
 }
 
+/// #1707: a window that belongs to Arke's, as a context menu extension makes one, can take the
+/// activation for a moment while the menu fills in. The menu stays if Arke's window is in front
+/// again right after; if the other window stays, the menu goes.
+#[gpui::test]
+fn a_window_of_its_own_flashing_by_leaves_the_menu_open(cx: &mut TestAppContext) {
+    use crate::popup::InFront;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    let opened = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        open_menu_at(&view, cx, point(px(300.), px(200.)));
+        assert_eq!(popups(cx).len(), 1);
+    };
+    let later = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        view.update(cx, |v, _| v.context_menu.open.is_some())
+    };
+
+    for first in [InFront::Belongs, InFront::This] {
+        opened(cx);
+        crate::popup::set_test_in_front(first);
+        cx.deactivate_window();
+        crate::popup::set_test_in_front(InFront::This);
+        assert!(later(cx), "gone, though Arke is in front ({first:?})");
+        cx.simulate_keystrokes("escape");
+    }
+
+    opened(cx);
+    crate::popup::set_test_in_front(InFront::Belongs);
+    cx.deactivate_window();
+    assert!(!later(cx), "it stayed in front: a dialog, say");
+
+    // Nor is a menu opened meanwhile closed for what happened to the one before it.
+    opened(cx);
+    crate::popup::set_test_in_front(InFront::Belongs);
+    cx.deactivate_window();
+    cx.simulate_keystrokes("escape");
+    opened(cx);
+    assert!(later(cx), "the next menu was closed");
+}
+
 /// Near the bottom right corner of a small window the menu isn't squeezed into it: it opens at the
 /// pointer and reaches past the window, kept inside the monitor's work area.
 #[gpui::test]
@@ -438,10 +483,63 @@ fn a_settings_dropdown_opened_with_the_mouse_shows_no_keyboard_cursor(cx: &mut T
     );
 }
 
+/// The font list, which is longer than the other dropdowns' lists, has the scrollbar of the other
+/// long lists (#1136): 120 fonts don't fit, so it scrolls, building only the rows in view.
+#[gpui::test]
+fn the_font_list_has_a_scrollbar(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let scale = cx.update(|window, _| window.scale_factor());
+    crate::popup::set_test_monitors(vec![Monitor {
+        bounds: ScreenRect::new(0, 0, 8000, 6000),
+        work: ScreenRect::new(0, 0, 8000, 6000),
+        scale,
+    }]);
+    // Tall enough that the whole Appearance page is in view.
+    cx.simulate_resize(size(px(1200.), px(3000.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.appearance"));
+    let panel = ws
+        .read_with(cx, |ws, _| ws.settings_panel_for_test())
+        .expect("Settings is open");
+    let names: Vec<String> = (0..120).map(|i| format!("Font {i:03}")).collect();
+    panel.update(cx, |p, cx| {
+        p.set_fonts_for_test(&names);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("font").expect("the font dropdown is drawn");
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    let scrolled = |cx: &mut VisualTestContext| {
+        read_settings(&ws, cx, |p, _| p.list_scroll_for_test()).expect("Settings is open")
+    };
+    let (top, max) = scrolled(cx);
+    assert_eq!(top, px(0.), "starts at the top");
+    assert!(max > px(0.), "120 fonts don't fit: {max:?}");
+
+    // Only the rows in view are built, in the list's own window. (A press on the track can't be
+    // tried here: in tests a press makes the list's window the active one, and Settings closes
+    // its dropdowns when its window stops being active; Windows doesn't activate the list.)
+    let popup = popups(cx).pop().expect("the list has a window");
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    popup_cx.run_until_parked();
+    let drawn = (0..names.len())
+        .filter(|ix| {
+            let selector: &'static str = Box::leak(format!("font-{ix}").into_boxed_str());
+            popup_cx.debug_bounds(selector).is_some()
+        })
+        .count();
+    assert!(drawn > 0 && drawn < names.len(), "{drawn} rows drawn");
+}
+
 /// The › menu in the path bar opens under the bar at the › pressed, and above the bar when there
 /// is no room below, not over it. Opened with the mouse, it lights no row (the current folder is
 /// in bold); an arrow key lights the next one.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_path_bar_folder_menu_opens_under_the_bar_or_above_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("b"), dir("c"), dir("d")]);
@@ -588,6 +686,7 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
 /// Pressing the › that opened the path bar's folder menu again closes it, as a menu's button does,
 /// rather than closing it on the press and opening it again on the release.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_path_bar_folder_menu_closes_when_its_chevron_is_pressed_again(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("b"), dir("c")]);
@@ -614,6 +713,7 @@ fn the_path_bar_folder_menu_closes_when_its_chevron_is_pressed_again(cx: &mut Te
 /// sidebar has it, nothing is read) and the network shares opened before. The drive the path is
 /// on is in bold and the keys start there; Enter opens the row, Home opens the Home page.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn the_path_bar_lists_the_drives_before_the_first_segment(cx: &mut TestAppContext) {
     use arke_core::format::format_size;
     let fs = FakeFs::new();
@@ -789,6 +889,7 @@ fn click_menu_delete(view: &Entity<Explorer>, cx: &mut VisualTestContext, modifi
 /// Shift+click on the menu's Delete button deletes permanently after asking, as in File Explorer:
 /// nothing is recycled. Space then confirms and the file is purged.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn shift_click_on_the_menus_delete_button_asks_to_delete_permanently(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
@@ -888,6 +989,7 @@ fn a_long_path_bar_folder_menu_has_a_scrollbar(cx: &mut TestAppContext) {
 
 /// A plain click on the menu's Delete button still recycles, without asking.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_plain_click_on_the_menus_delete_button_recycles(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);

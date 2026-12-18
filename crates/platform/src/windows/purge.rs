@@ -12,7 +12,8 @@
 //! - Paths are used in their `\\?\` form, so long paths and names Windows normally mangles (a
 //!   trailing period or space, `con`, `nul`) are deleted too instead of "not found".
 //! - Folders are listed once (large fetches) and their attributes used as listed, with no stat per
-//!   item; a folder is emptied on 4 to 8 threads, bottom-up ([`walk`]).
+//!   item; a folder is emptied bottom-up on up to 4 to 8 threads, as many as don't make each
+//!   removal slower, so the drive stays usable for other programs ([`walk`]).
 //! - Cancel is checked before each item; progress goes to `OpProgress`.
 //!
 //! Call from a background thread.
@@ -30,7 +31,14 @@ use crate::types::{ItemFailure, OpOutcome, OpProgress};
 
 use crate::error::PlatformError;
 
+// Also "Get access permanently"'s test of whether a folder's permissions refuse listing it
+// (`folder_access.rs`).
+pub(crate) mod access;
 mod walk;
+
+/// Failures of emptying a bin that get a line of their own in the log; the rest are counted in
+/// the operation's summary.
+const LOGGED_FAILURES: usize = 5;
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -124,16 +132,19 @@ fn millis(d: std::time::Duration) -> u64 {
 /// ([`shell_notify`](crate::windows::shell_notify)).
 pub(crate) fn purge(paths: &[PathBuf], progress: &OpProgress) -> Result<OpOutcome, PlatformError> {
     use crate::windows::shell_notify::{Change, Pending};
+    progress.log.ran("purge");
     let mut failed: Vec<(PathBuf, io::Error)> = Vec::new();
     // Told once the walk is over, or cancelled.
     let mut gone = Pending::default();
     let patience = Patience::none();
+    let pace = walk::Pace::default();
     for path in paths {
         let failed_before = failed.len();
         match remove_tree(
             &arke_core::path::verbatim(path),
             progress,
             &patience,
+            &pace,
             &mut failed,
         ) {
             Walked::Cancelled => return Ok(OpOutcome::Cancelled),
@@ -187,6 +198,7 @@ pub(crate) fn purge_bin(
             name: stray.data.display().to_string(),
         });
     }
+    progress.log.ran("purge");
     progress
         .work_total
         .store(items.len() as u64, Ordering::Relaxed);
@@ -196,11 +208,13 @@ pub(crate) fn purge_bin(
     let mut partial = None;
     // Waits for files the shell or a scanner still holds, over the whole bin at most (#899).
     let patience = Patience::bin();
+    let pace = walk::Pace::default();
     for (ix, item) in items.iter().enumerate() {
         let data = arke_core::path::verbatim(&item.data);
         let done_before = progress.done.load(Ordering::Relaxed);
         let mut here: Vec<(PathBuf, io::Error)> = Vec::new();
-        cancelled = remove_tree(&data, progress, &patience, &mut here) == Walked::Cancelled;
+        let walked = remove_tree(&data, progress, &patience, &pace, &mut here);
+        cancelled = walked == Walked::Cancelled;
         let mut here: Vec<ItemFailure> = here
             .into_iter()
             .map(|(path, e)| ItemFailure::io(arke_core::path::unverbatim(&path), &e))
@@ -232,10 +246,30 @@ pub(crate) fn purge_bin(
     // Programs holding files are looked up once for the whole batch (capped), by real path.
     let (owners, mut failed): (Vec<usize>, Vec<ItemFailure>) = failed.into_iter().unzip();
     crate::windows::fileops::explain(&mut failed);
-    for (failure, ix) in failed.iter_mut().zip(owners) {
+    for (n, (failure, ix)) in failed.iter_mut().zip(owners).enumerate() {
+        // Denied where the user has no permission to delete (#1218): it stays "access denied",
+        // which an administrator can do something about.
+        let refused = failure.reason == arke_core::failure::FailReason::AccessDenied
+            && access::lacks_permission(&arke_core::path::verbatim(&failure.path));
+        // The first few only: a bin full of locked items would fill the log, and the
+        // operation's summary line counts them all.
+        if n < LOGGED_FAILURES {
+            log::info!(
+                "purge: {} failed: {:?}{}",
+                failure.path.display(),
+                failure.reason,
+                if refused {
+                    ", refused by its permissions"
+                } else {
+                    ""
+                }
+            );
+        }
         failure.path = shown_path(&failure.path, &items[ix]);
         // Still denied after waiting: something holds it for the moment, not a missing permission.
-        failure.reason = arke_core::failure::in_recycle_bin(failure.reason);
+        if !refused {
+            failure.reason = arke_core::failure::in_recycle_bin(failure.reason);
+        }
     }
     match (cancelled, partial) {
         (true, None) if failed.is_empty() => Ok(OpOutcome::Cancelled),
@@ -386,8 +420,9 @@ fn list_dir_std(dir: &Path) -> io::Result<Vec<Child>> {
 /// saves.
 const PARALLEL_MIN: usize = 64;
 
-/// How many threads empty a folder: the machine's, within 4 to 8. Deleting is
-/// mostly waiting on the file system (and antivirus), so more than the cores still helps.
+/// How many threads may empty a folder: the machine's, within 4 to 8. Deleting is
+/// mostly waiting on the file system (and antivirus), so more than the cores still helps where
+/// the drive keeps up; how many of them work at once follows that ([`walk`]).
 fn workers() -> usize {
     static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WORKERS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8)))
@@ -431,15 +466,18 @@ enum Walked {
     },
 }
 
-/// Deletes `path` and everything below it, a folder on several threads ([`walk`]).
+/// Deletes `path` and everything below it, a folder on several threads ([`walk`]). The waiting
+/// and the number of threads are the operation's, shared by all of its items.
 fn remove_tree(
     path: &Path,
     progress: &OpProgress,
     patience: &Patience,
+    pace: &walk::Pace,
     failed: &mut Vec<(PathBuf, io::Error)>,
 ) -> Walked {
     const FILE: Walked = Walked::Done { is_dir: false };
     const FOLDER: Walked = Walked::Done { is_dir: true };
+    progress.wait_if_paused();
     if progress.cancel.load(Ordering::Relaxed) {
         return Walked::Cancelled;
     }
@@ -478,7 +516,7 @@ fn remove_tree(
         return FILE;
     }
     let across = crate::windows::fast_copy::solid_state_at(path);
-    if walk::remove_folder(path, readonly, across, progress, patience, failed) {
+    if walk::remove_folder(path, readonly, across, progress, patience, pace, failed) {
         return Walked::Cancelled;
     }
     FOLDER

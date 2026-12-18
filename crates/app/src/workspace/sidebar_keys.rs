@@ -155,6 +155,9 @@ pub(super) struct SidebarKeys {
     pub(super) below: Cell<bool>,
     /// The row under the cursor.
     pub(super) cursor: RefCell<Option<SharedString>>,
+    /// A sidebar row was clicked last (#1045): the keyboard stays in the list, but F2 there with
+    /// nothing selected renames the favorite of the folder shown.
+    clicked: Rc<Cell<bool>>,
     /// The current folder's row, where the cursor starts.
     here: RefCell<Option<SharedString>>,
     /// When the current folder has no row (its parents are collapsed), the row of its nearest
@@ -262,7 +265,7 @@ impl SidebarKeys {
 
 impl Workspace {
     /// Whether the sidebar can take the keyboard (shown, not collapsed to its icons).
-    fn sidebar_takes_keys(cx: &mut gpui::App) -> bool {
+    pub(super) fn sidebar_takes_keys(cx: &mut gpui::App) -> bool {
         // Not while it is collapsed, nor while it has nothing to show and isn't drawn.
         !crate::theme::sidebar_gone()
             && !crate::settings::SettingsStore::global(cx)
@@ -707,7 +710,12 @@ impl Workspace {
     }
 
     /// Opens the cursor's row's menu, as a right click on the row does: below its start.
-    pub(super) fn sidebar_menu(&mut self, _: &SidebarMenu, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sidebar_menu(
+        &mut self,
+        _: &SidebarMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (row, at) = {
             let sidebar = self.sidebar.read(cx);
             let Some(key) = sidebar.keys.cursor.borrow().clone() else {
@@ -721,9 +729,8 @@ impl Workspace {
         let items = menu(self, cx);
         if !items.is_empty() {
             let position = gpui::point(at.left() + gpui::px(16.), at.bottom());
-            self.open_sidebar_menu(position, items, cx);
             // From the keyboard: the access keys are underlined from the start.
-            self.show_menu_cues();
+            self.open_folder_menu(position, items, true, window, cx);
         }
     }
 
@@ -757,6 +764,34 @@ impl Workspace {
             if let Some(back) = back {
                 self.rename_returns_to(back, cx);
             }
+        }
+    }
+
+    /// F2 in the list with nothing to rename there, the folder shown being `path`: right after a
+    /// click in the sidebar, renames that folder's favorite, as File Explorer renames the
+    /// navigation pane's item just clicked (#1045); otherwise `path` itself when it is a place
+    /// that can be (a mapped drive, a network place).
+    pub(super) fn rename_shown_place(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked = self.sidebar.read(cx).keys.clicked.replace(false);
+        let favorite = clicked && {
+            let places = std::sync::Arc::clone(&self.active_view().read(cx).places);
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            crate::quick_access::is_favorite(settings, path, &places)
+        };
+        if !favorite {
+            self.start_place_rename(path, window, cx);
+            return;
+        }
+        let back = window.focused(cx);
+        let action = super::sidebar::SidebarAction::RenameFavorite(path.to_path_buf());
+        self.run_sidebar_action(action, window, cx);
+        if let Some(back) = back {
+            self.rename_returns_to(back, cx);
         }
     }
 
@@ -877,6 +912,13 @@ impl super::sidebar::Sidebar {
         if here {
             *keys.here.borrow_mut() = Some(key.clone());
         }
+        // A click on a row, for F2 in the list (#1045); the row keeps the press.
+        let clicked = Rc::clone(&keys.clicked);
+        let el = el.capture_any_mouse_down(move |e: &gpui::MouseDownEvent, _, _| {
+            if e.button == gpui::MouseButton::Left {
+                clicked.set(true);
+            }
+        });
         let focused = keys.focused.get();
         if !focused && !crate::a11y::active() {
             return el;

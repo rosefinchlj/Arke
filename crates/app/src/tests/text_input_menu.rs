@@ -207,6 +207,19 @@ fn clicking_away_closes_the_menu(cx: &mut TestAppContext) {
     );
 }
 
+/// #1121: a click on the address bar's blank end shows the path selected, and Ctrl+C copies it.
+#[gpui::test]
+fn a_click_on_the_address_bar_then_ctrl_c_copies_it(cx: &mut TestAppContext) {
+    let (_view, cx) = rename_setup(cx);
+    let blank = cx.debug_bounds("path-blank").expect("the bar's blank end");
+    cx.simulate_click(blank.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(super::path_bar::editing_path(cx));
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some(r"C:\r"));
+}
+
 /// The address bar: its own menu while showing the breadcrumbs, the edit menu while typing.
 #[gpui::test]
 fn address_bar_edit_menu_only_while_editing(cx: &mut TestAppContext) {
@@ -624,6 +637,7 @@ fn the_search_box_holding_a_query_takes_clicks_like_a_text_box(cx: &mut TestAppC
 
 /// Tab completing a typed path can be taken back with Ctrl+Z (it used to wipe Undo).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_tab_completed_path_can_be_undone(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\p", vec![dir("Docs"), dir("Downloads")]);
@@ -674,6 +688,27 @@ fn ctrl_moves_selects_and_erases_by_word(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("end shift-home backspace");
     assert_eq!(text(&input, cx), "");
     assert!(super::path_bar::editing_path(cx), "still editing");
+}
+
+/// In a one-line box Shift+Up selects to the start of the text and Shift+Down to its end, as in a
+/// Windows edit box (#1593).
+#[gpui::test]
+fn shift_up_and_down_select_to_the_ends_of_a_one_line_box(cx: &mut TestAppContext) {
+    let (view, cx) = rename_setup(cx);
+    cx.simulate_keystrokes("end f2");
+    let input = rename_input(&view, cx);
+    cx.run_until_parked();
+    let selection = |cx: &mut VisualTestContext| input.read_with(cx, |i, _| i.selection());
+    cx.simulate_keystrokes("home right right shift-down");
+    assert_eq!(selection(cx), 2..11, "to the end");
+    cx.simulate_keystrokes("shift-up");
+    assert_eq!(
+        selection(cx),
+        0..2,
+        "back past the start of the selection, to the start"
+    );
+    cx.simulate_keystrokes("shift-down");
+    assert_eq!(selection(cx), 2..11, "and to the end again");
 }
 
 /// Double-click selects the word under the pointer, triple-click the whole text (#284).

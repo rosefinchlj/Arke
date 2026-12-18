@@ -9,11 +9,12 @@ use arke_core::{Entry, NavKind, SearchHit, Selection};
 use gpui::{App, Context, KeyDownEvent, MouseDownEvent, Pixels, ScrollStrategy, Window};
 
 use super::{
-    AppEvent, Escape, Explorer, ExplorerEvent, ExtendFirst, ExtendLast, ExtendLeft, ExtendNext,
-    ExtendPageDown, ExtendPageUp, ExtendPrev, ExtendRight, GoUp, MoveLeft, MoveRight, OpenInNewTab,
-    OpenInSplit, OpenLocation, OpenSelected, SelectAll, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrev, ShowProperties, SpacePreview, Step, ToggleCursor,
-    ViewColumns, ViewDetails, ViewMode, preview, spawn_thread,
+    AppEvent, CursorFirst, CursorLast, CursorLeft, CursorNext, CursorPrev, CursorRight, Escape,
+    Explorer, ExplorerEvent, ExtendFirst, ExtendLast, ExtendLeft, ExtendNext, ExtendPageDown,
+    ExtendPageUp, ExtendPrev, ExtendRight, GoUp, InvertSelection, MoveLeft, MoveRight,
+    OpenInNewTab, OpenInSplit, OpenLocation, OpenSelected, SelectAll, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ShowProperties, SpacePreview, Step,
+    ToggleCursor, ViewColumns, ViewDetails, ViewMode, preview, spawn_thread,
 };
 use crate::press_guard::is_double_click;
 use crate::settings::Density;
@@ -139,6 +140,11 @@ impl Explorer {
             self.photo_scroll_to_index(ix, strategy);
             return;
         }
+        // The List view scrolls sideways to the item's column, once it is laid out (`flow.rs`).
+        if self.flow_active() {
+            self.flow_reveal(ix, strategy);
+            return;
+        }
         let row = if self.grid_active() {
             // Grouped grid scrolls by slot.
             self.grid_groups()
@@ -165,8 +171,15 @@ impl Explorer {
         if self.view_mode == mode {
             return;
         }
+        // The List view scrolls sideways and the others down (Details only sideways when its
+        // columns are wider than the pane): either starts from the list's corner in the other.
+        if (mode == ViewMode::List) != (self.view_mode == ViewMode::List) {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::Point::default());
+        }
         self.view_mode = mode;
         self.photos_view_changed(mode);
+        self.rename_view_changed(cx);
         // Grouped by a date, folders go into the date sections only outside column view.
         self.ensure_sorted(cx);
         self.icons.recenter |= mode == ViewMode::Icons;
@@ -180,9 +193,18 @@ impl Explorer {
         if let Some(ix) = self.cursor {
             self.scroll_to_index(ix, ScrollStrategy::Center);
         } else {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.scroll_to_top();
         }
         cx.notify();
+    }
+
+    /// Scrolls the folder's list back to its start (in the List view, sideways).
+    pub(super) fn scroll_to_top(&self) {
+        if self.flow_active() {
+            self.flow_reveal(0, ScrollStrategy::Top);
+        } else {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
     }
 
     pub(super) fn view_details(&mut self, _: &ViewDetails, _: &mut Window, cx: &mut Context<Self>) {
@@ -206,7 +228,7 @@ impl Explorer {
         if self.tree_left(cx) {
             return;
         }
-        if self.grid_active() || self.photos_active() {
+        if self.side_by_side() {
             self.select_index(self.target(Step::Left, w), cx);
         } else if self.columns_active() {
             // Column view: Left goes up.
@@ -227,7 +249,7 @@ impl Explorer {
         if self.tree_right(cx) {
             return;
         }
-        if self.grid_active() || self.photos_active() {
+        if self.side_by_side() {
             self.select_index(self.target(Step::Right, w), cx);
         } else if self.columns_active()
             && let Some(ix) = self.current_cursor()
@@ -284,6 +306,15 @@ impl Explorer {
         // a page a screen within the column (`photos/layout.rs`).
         if self.photos_active()
             && let Some(to) = self.photo_target(step)
+        {
+            return to;
+        }
+        // The List view: Left and Right to the column before or after, a page a screen of
+        // columns; Up and Down through the list's order, below. In Quick Look, which covers the
+        // columns, Left and Right are the previous and next item, as in every view.
+        if self.flow_active()
+            && !self.quick_look.open
+            && let Some(to) = self.flow_target(step)
         {
             return to;
         }
@@ -398,14 +429,20 @@ impl Explorer {
         self.extend_index(self.target(Step::Next, w), cx);
     }
     pub(super) fn extend_left(&mut self, _: &ExtendLeft, w: &mut Window, cx: &mut Context<Self>) {
-        if self.grid_active() || self.photos_active() {
+        if self.side_by_side() {
             self.extend_index(self.target(Step::Left, w), cx);
         }
     }
     pub(super) fn extend_right(&mut self, _: &ExtendRight, w: &mut Window, cx: &mut Context<Self>) {
-        if self.grid_active() || self.photos_active() {
+        if self.side_by_side() {
             self.extend_index(self.target(Step::Right, w), cx);
         }
+    }
+
+    /// Items sit side by side, so Left and Right move between them: the icons grid, the photo
+    /// wall and the List view's columns.
+    fn side_by_side(&self) -> bool {
+        self.grid_active() || self.photos_active() || self.flow_active()
     }
     pub(super) fn extend_page_up(
         &mut self,
@@ -430,6 +467,66 @@ impl Explorer {
         self.extend_index(self.target(Step::Last, w), cx);
     }
 
+    /// Ctrl+arrows, Ctrl+Home and Ctrl+End: the cursor goes where the plain key would take it, and
+    /// what is selected stays as it is (D#1160). The item under the cursor is told to a screen
+    /// reader as the focused one, and as selected or not.
+    pub(super) fn cursor_step(&mut self, step: Step, w: &Window, cx: &mut Context<Self>) {
+        // Left and Right go sideways only where items sit side by side.
+        if matches!(step, Step::Left | Step::Right) && !self.side_by_side() {
+            return;
+        }
+        if self.search_cursor_move(step, w, cx) {
+            return;
+        }
+        self.move_cursor_to(self.target(step, w), cx);
+    }
+
+    /// Puts the cursor on item `ix` without touching the selection.
+    pub(super) fn move_cursor_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        // While renaming, arrow keys belong to the input.
+        if self.renaming.is_some() {
+            return;
+        }
+        let len = self.list_len();
+        if len == 0 {
+            return;
+        }
+        let ix = ix.min(len - 1);
+        if self.search.mode {
+            self.search_move_cursor(ix);
+            let row = self.search_row_of(ix);
+            self.search
+                .scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        } else if let Some(view) = self.view() {
+            self.reveal_item(ix);
+            self.selection.move_cursor(&view, ix);
+            self.cursor = Some(ix);
+            self.scroll_to_cursor = None;
+            self.scroll_to_index(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cursor_prev(&mut self, _: &CursorPrev, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(self.vertical_step(Step::Prev), w, cx);
+    }
+    pub(super) fn cursor_next(&mut self, _: &CursorNext, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(self.vertical_step(Step::Next), w, cx);
+    }
+    pub(super) fn cursor_left(&mut self, _: &CursorLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(Step::Left, w, cx);
+    }
+    pub(super) fn cursor_right(&mut self, _: &CursorRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(Step::Right, w, cx);
+    }
+    pub(super) fn cursor_first(&mut self, _: &CursorFirst, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(Step::First, w, cx);
+    }
+    pub(super) fn cursor_last(&mut self, _: &CursorLast, w: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_step(Step::Last, w, cx);
+    }
+
     pub(super) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         if self.search.mode {
             self.search_select_all();
@@ -438,6 +535,28 @@ impl Explorer {
         }
         if let Some(view) = self.view() {
             self.selection.select_all(&view);
+            self.drop_hidden_selection();
+            cx.notify();
+        }
+    }
+
+    /// "Invert selection" (#879): every item that isn't selected, and none of the ones that are.
+    pub(super) fn invert_selection(
+        &mut self,
+        _: &InvertSelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.mode {
+            if let Some(keys) = self.search_keys() {
+                self.search_pick.picked = true;
+                self.search_pick.selection.invert(&keys);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(view) = self.view() {
+            self.selection.invert(&view);
             self.drop_hidden_selection();
             cx.notify();
         }
@@ -535,13 +654,18 @@ impl Explorer {
         }
     }
 
-    /// Ctrl+Enter: opens the folder under the cursor in a new tab.
+    /// Ctrl+Enter: opens the folder under the cursor in a new tab, or, with several folders
+    /// selected, each of them in one of its own, as many as "Open file location in new tab" opens
+    /// ([`MAX_LOCATION_TABS`](super::search_select::MAX_LOCATION_TABS)).
     pub(super) fn open_in_new_tab(
         &mut self,
         _: &OpenInNewTab,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if Self::open_folders_in_tabs(&self.menu_targets(), cx) {
+            return;
+        }
         if let Some(ix) = self.current_cursor()
             && let Some((path, true)) = self.path_at(ix)
         {
@@ -550,6 +674,25 @@ impl Explorer {
                 activate: true,
             });
         }
+    }
+
+    /// Opens the folders among `targets`, each in a tab of its own with the first in front. Does
+    /// nothing and says false when there aren't several.
+    pub(super) fn open_folders_in_tabs(
+        targets: &[(PathBuf, bool)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let folders: Vec<(PathBuf, Vec<Arc<str>>)> = targets
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(path, _)| (path.clone(), Vec::new()))
+            .take(super::search_select::MAX_LOCATION_TABS)
+            .collect();
+        let several = folders.len() > 1;
+        if several {
+            cx.emit(ExplorerEvent::OpenLocations { folders });
+        }
+        several
     }
 
     /// "Open in split pane": the folder under the cursor opens beside this one.
@@ -579,6 +722,14 @@ impl Explorer {
             && let Some(path) = self.current_path()
         {
             targets.push((path.to_path_buf(), true));
+        }
+        // The menu has no Properties on a server: the window would walk its folders and read its
+        // pictures, which means downloading them.
+        if targets
+            .iter()
+            .any(|(path, _)| arke_core::remote::is_remote(path))
+        {
+            return;
         }
         self.open_properties(targets, cx);
     }
@@ -636,6 +787,16 @@ impl Explorer {
     /// Windows opens with Arke itself isn't handed over: that would only start Arke with it again,
     /// over and over (#913); the tab says so instead.
     pub(super) fn open_file(&self, path: PathBuf, cx: &mut App) {
+        self.open_file_sorted(path, Some(self.sort), cx);
+    }
+
+    /// [`Self::open_file`] for a file that isn't in the folder shown, which has no view order to
+    /// step in: a recent file on Home, a favorite file in the sidebar (#348).
+    pub(crate) fn open_file_elsewhere(&self, path: PathBuf, cx: &mut App) {
+        self.open_file_sorted(path, None, cx);
+    }
+
+    fn open_file_sorted(&self, path: PathBuf, sort: Option<arke_core::SortSpec>, cx: &mut App) {
         // Opened files rank first among same-name results in "This PC" search.
         crate::search_history::SearchHistory::record(&path, false, cx);
         let shell = Arc::clone(&self.services.shell);
@@ -643,20 +804,44 @@ impl Explorer {
         let shortcut = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        let sort = self.sort;
         spawn_thread("shell-open", move || {
             if shortcut && let Some((target, true)) = shell.shortcut_target(&path) {
                 let _ = tx.send(AppEvent::OpenFolder(target));
                 return;
             }
-            if shell.opens_with_arke(&path) {
+            let started = std::time::Instant::now();
+            let arke = shell.opens_with_arke(&path);
+            // The program's name is read before the file is handed over: in a slow open
+            // (#1059) the log tells this step from the next ones (`Shell::open`).
+            let checked = started.elapsed();
+            if checked.as_millis() >= 100 {
+                log::info!("open {}: program checked in {checked:?}", path.display());
+            }
+            if arke {
                 log::info!("{} opens with Arke: not handed to Windows", path.display());
                 let error = crate::shell::ShellError::OpensWithArke;
                 let _ = tx.send(AppEvent::OpenFailed { path, error });
                 return;
             }
-            if let Err(error) = shell.open(&path, Some(sort)) {
+            if let Err(error) = shell.open(&path, sort) {
                 let _ = tx.send(AppEvent::OpenFailed { path, error });
+            }
+        });
+    }
+
+    /// Runs `task`, which asks the system for something on behalf of the sidebar or Home, on the
+    /// thread `name`; what it says went wrong shows on this pane's error toast, as for the same
+    /// thing asked in the list.
+    pub(crate) fn ask_shell(
+        &self,
+        name: &str,
+        task: impl FnOnce(&dyn crate::shell::Shell) -> Result<(), String> + Send + 'static,
+    ) {
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread(name, move || {
+            if let Err(error) = task(&*shell) {
+                let _ = tx.send(AppEvent::Notice(Err(error)));
             }
         });
     }
@@ -853,7 +1038,6 @@ impl Explorer {
             || m.shift
             || m.alt
             || m.platform
-            || self.search.mode
             || self.renaming.is_some()
             || self.marquee.is_some()
             || self.context_menu.open.is_some()
@@ -864,10 +1048,7 @@ impl Explorer {
             self.press.hover_pick = None;
             return;
         }
-        let Some(name) = self
-            .view()
-            .and_then(|v| v.get(ix).map(|e| Arc::clone(&e.name)))
-        else {
+        let Some(name) = self.hover_key(ix) else {
             return;
         };
         if self
@@ -892,6 +1073,16 @@ impl Explorer {
         self.press.hover_pick = Some((ix, name, task));
     }
 
+    /// What names item `ix` for the hover timer: its name in a folder's list, the hit's path below
+    /// the search root (`rel`) in search results, where names repeat across folders (#1275).
+    fn hover_key(&self, ix: usize) -> Option<Arc<str>> {
+        if self.search.mode {
+            return self.search_hit(Some(ix)).map(|hit| Arc::clone(&hit.rel));
+        }
+        self.view()
+            .and_then(|v| v.get(ix).map(|e| Arc::clone(&e.name)))
+    }
+
     /// The pointer left item `ix`: its pending selection is off.
     pub(super) fn on_row_pointer_left(&mut self, ix: usize) {
         if self
@@ -914,12 +1105,28 @@ impl Explorer {
             || m.shift
             || m.alt
             || m.platform
-            || self.search.mode
             || self.renaming.is_some()
             || self.marquee.is_some()
             || self.context_menu.open.is_some()
             || cx.has_active_drag()
         {
+            return;
+        }
+        if self.search.mode {
+            // Search results: the same pick, on the hits' own selection.
+            if self.hover_key(ix).is_none_or(|key| &*key != name) {
+                return;
+            }
+            if self.search_pick.picked
+                && self.search_pick.selection.len() == 1
+                && self.search_pick.selection.contains(name)
+                && self.search.cursor == Some(ix)
+            {
+                return;
+            }
+            self.search_select_only(ix);
+            self.press.on_release = None;
+            cx.notify();
             return;
         }
         let Some(view) = self.view() else { return };
@@ -1069,15 +1276,16 @@ impl Explorer {
         }
         // Taken here, the key is stopped, so Windows doesn't also make it a character for the
         // list's input method handler (`list_ime.rs`): a letter counts once.
-        if self.type_ahead(text, cx) {
+        if self.type_ahead(text, event.is_held, cx) {
             cx.stop_propagation();
         }
     }
 
-    /// Type-to-select with `text`, typed or committed by an input method (`list_ime.rs`). False
-    /// when the list takes no type-ahead now: Space outside a name being typed, searching or
-    /// filtering (the keys go to the search box), nothing listed.
-    pub(super) fn type_ahead(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// Type-to-select with `text`, typed or committed by an input method (`list_ime.rs`). When no
+    /// name matches, the system's default sound says so, as in File Explorer (#1693); not for the
+    /// repeats of a key `held` down. False when the list takes no type-ahead now: Space outside a
+    /// name being typed, searching or filtering (the keys go to the search box), nothing listed.
+    pub(super) fn type_ahead(&mut self, text: &str, held: bool, cx: &mut Context<Self>) -> bool {
         // Space starts no type-ahead: it is the Quick Look command's key (`space_preview_action`),
         // and with that key cleared it does nothing. Inside a name being typed it is a letter.
         if text == " " && !self.typeahead.is_typing(Instant::now()) {
@@ -1095,6 +1303,8 @@ impl Explorer {
             .input(text, Instant::now(), &list, self.cursor);
         if let Some(ix) = found {
             self.select_index(ix, cx);
+        } else if !held {
+            self.services.shell.beep();
         }
         true
     }
