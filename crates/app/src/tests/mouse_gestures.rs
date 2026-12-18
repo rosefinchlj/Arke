@@ -20,6 +20,16 @@ fn enable(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn enable_anywhere(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |store, _| {
+            store.settings.mouse_gestures = true;
+            store.settings.mouse_gestures_anywhere = true;
+        });
+    });
+    cx.run_until_parked();
+}
+
 fn blank(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Point<Pixels> {
     let bounds = view.update(cx, |view, _| view.list_bounds_for_test());
     point(bounds.left() + px(100.), bounds.bottom() - px(24.))
@@ -191,7 +201,8 @@ fn escape_cancels_and_an_outside_release_completes(cx: &mut TestAppContext) {
 /// With gestures on, an item's right press still belongs to the file drag code: the gesture state
 /// must not swallow it or start navigating.
 #[gpui::test]
-fn item_right_drag_is_untouched_by_mouse_gestures(cx: &mut TestAppContext) {    let fs = FakeFs::new();
+fn item_right_drag_is_untouched_by_mouse_gestures(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
     fs.insert_dir(r"C:\mg", vec![dir("sub"), file("a.txt", 1)]);
     fs.insert_dir(r"C:\mg\sub", vec![]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\mg");
@@ -226,9 +237,110 @@ fn item_right_drag_is_untouched_by_mouse_gestures(cx: &mut TestAppContext) {    
     cx.update(|_, cx| assert!(!cx.has_active_drag()));
 }
 
+/// Anywhere gestures replace a file's right drag, without also starting GPUI/Shell drag and drop.
+#[gpui::test]
+fn anywhere_item_drag_is_a_gesture_not_file_drag(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![file("a.txt", 1)]);
+    fs.insert_dir(r"C:\b", vec![file("b.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "a", loaded(r"C:\a"));
+    view.update(cx, |view, cx| {
+        view.navigate(PathBuf::from(r"C:\b"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "b", loaded(r"C:\b"));
+    enable_anywhere(cx);
+
+    let (bounds, row) = view.update(cx, |view, _| {
+        (view.list_bounds_for_test(), view.row_height())
+    });
+    let on_item = point(bounds.left() + px(100.), bounds.top() + row * 0.5);
+    let to = on_item + point(px(-80.), px(0.));
+    cx.simulate_mouse_down(on_item, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.update(cx, |view, _| view.right_press.is_none()));
+    cx.simulate_mouse_move(to, Some(MouseButton::Right), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!cx.has_active_drag());
+        assert!(!cx.has_global::<crate::explorer::RightDrag>());
+    });
+    assert_eq!(
+        view.update(cx, |view, _| view.gesture_debug().0),
+        Some(crate::explorer::mouse_gestures::Verdict::Action(
+            crate::explorer::mouse_gestures::GestureAction::Back
+        ))
+    );
+    cx.simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
+    wait_until(cx, &view, "back to a", loaded(r"C:\a"));
+    assert_eq!(at(&view, cx), Some(PathBuf::from(r"C:\a")));
+    assert!(view.update(cx, |view, _| view.context_menu.open.is_none()));
+}
+
+/// An item click keeps its selection and opens its menu, not the background menu. Esc drops both
+/// an item gesture and any Shell menu prefetched for the click.
+#[gpui::test]
+fn anywhere_item_click_and_escape_keep_menu_semantics(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\mg", vec![dir("sub"), file("a.txt", 1)]);
+    fs.insert_dir(r"C:\mg\sub", vec![]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\mg");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\mg"));
+    enable_anywhere(cx);
+    let (bounds, row) = view.update(cx, |view, _| {
+        (view.list_bounds_for_test(), view.row_height())
+    });
+    let on_folder = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+
+    cx.simulate_mouse_down(on_folder, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.update(cx, |view, _| view.context_menu.open.is_none()));
+    assert_eq!(
+        view.update(cx, |view, _| super::selected_name(view)),
+        Some("sub".to_owned())
+    );
+    cx.simulate_mouse_up(on_folder, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.update(cx, |view, _| view.context_menu.open.is_some()));
+    assert_eq!(
+        view.update(cx, |view, _| super::selected_name(view)),
+        Some("sub".to_owned()),
+        "an item click must not take the blank-space path and clear the selection"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    cx.simulate_mouse_down(on_folder, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(
+        on_folder + point(px(80.), px(0.)),
+        Some(MouseButton::Right),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.update(cx, |view, _| {
+        view.context_menu.open.is_none()
+            && view.context_menu.early.is_none()
+            && view.right_press.is_none()
+    }));
+    cx.simulate_mouse_up(
+        on_folder + point(px(80.), px(0.)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(at(&view, cx), Some(PathBuf::from(r"C:\mg")));
+    assert!(view.update(cx, |view, _| view.context_menu.open.is_none()));
+}
+
 /// Home's left drag goes back through the workspace, as the toolbar's Back does there.
 #[gpui::test]
-fn home_left_drag_goes_back(cx: &mut TestAppContext) {    let fs = FakeFs::new();
+fn home_left_drag_goes_back(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
     fs.insert_many(r"C:\a", 1);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
@@ -238,7 +350,11 @@ fn home_left_drag_goes_back(cx: &mut TestAppContext) {    let fs = FakeFs::new()
     enable(cx);
 
     drag(cx, point(px(400.), px(500.)), point(px(-80.), px(0.)));
-    assert_eq!(at(&view, cx), Some(PathBuf::from(r"C:\a")), "back to the folder");
+    assert_eq!(
+        at(&view, cx),
+        Some(PathBuf::from(r"C:\a")),
+        "back to the folder"
+    );
     assert!(
         ws.update(cx, |ws, _| ws.home_page_for_test().is_none()),
         "back left Home"
@@ -294,7 +410,8 @@ fn home_blank_right_press_starts_a_gesture(cx: &mut TestAppContext) {
 
 /// Down opens the selected folder; with no selection it does nothing.
 #[gpui::test]
-fn down_opens_the_selected_folder(cx: &mut TestAppContext) {    let fs = FakeFs::new();
+fn down_opens_the_selected_folder(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
     fs.insert_dir(r"C:\w", vec![dir("sub"), file("a.txt", 1)]);
     fs.insert_dir(r"C:\w\sub", vec![]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\w");
@@ -380,7 +497,11 @@ fn tab_gestures_close_and_reopen(cx: &mut TestAppContext) {
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "a", loaded(r"C:\a"));
     let from = blank(&view, cx);
-    drag_legs(cx, from, &[point(px(-80.), px(0.)), point(px(0.), px(-80.))]);
+    drag_legs(
+        cx,
+        from,
+        &[point(px(-80.), px(0.)), point(px(0.), px(-80.))],
+    );
     assert_eq!(
         ws.update(cx, |ws, _| ws.tab_views().count()),
         2,
@@ -436,7 +557,9 @@ fn home_card_centres_on_the_page(cx: &mut TestAppContext) {
         Modifiers::none(),
     );
     cx.run_until_parked();
-    let card = cx.debug_bounds("gesture-card").expect("the card is drawn on Home");
+    let card = cx
+        .debug_bounds("gesture-card")
+        .expect("the card is drawn on Home");
     let (card, content) = (card.center(), content.center());
     assert!(
         (card.x - content.x).abs() < px(4.) && (card.y - content.y).abs() < px(4.),

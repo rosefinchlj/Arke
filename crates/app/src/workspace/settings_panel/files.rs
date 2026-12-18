@@ -210,6 +210,13 @@ on_off_line!(
     "mouse-gestures",
     mouse_gestures
 );
+on_off_line!(
+    mouse_gestures_anywhere,
+    t!("settings.mouse_gestures_anywhere"),
+    Some(t!("settings.mouse_gestures_anywhere_desc")),
+    "mouse-gestures-anywhere",
+    mouse_gestures_anywhere
+);
 on_off_row!(
     preview_pane,
     Icon::Preview,

@@ -1,4 +1,5 @@
-//! Mouse gestures on the file list's empty space and on Home (#70's mouse counterpart).
+//! Mouse gestures on the file list's empty space and, with the anywhere setting, its items; also
+//! on Home (#70's mouse counterpart).
 //!
 //! A gesture is one or two straight legs of the pointer's path:
 //!
@@ -75,7 +76,7 @@ pub(crate) enum Verdict {
     Invalid,
 }
 
-/// A right press on empty list space that may become a gesture.
+/// A right press on empty list space, or on an item with anywhere gestures enabled.
 #[derive(Clone, Debug)]
 pub(crate) struct RightGesture {
     pub(crate) start: Point<Pixels>,
@@ -83,6 +84,9 @@ pub(crate) struct RightGesture {
     /// Shift was held when the press started: a release without a gesture opens the extended
     /// folder menu, as the ordinary blank-space right click does.
     pub(crate) extended: bool,
+    /// Started on a file or folder: a click keeps its selection and opens its menu instead of the
+    /// folder background menu.
+    on_item: bool,
     /// The pointer passed the system drag threshold.
     pub(crate) engaged: bool,
     /// Window coordinates, for the trail. Painted as they are: `paint_path` draws in window
@@ -96,6 +100,7 @@ impl RightGesture {
             start,
             current: start,
             extended,
+            on_item: false,
             engaged: false,
             trail: vec![start],
         }
@@ -134,7 +139,11 @@ impl RightGesture {
                 continue;
             }
             let leg = if moved.x.abs() >= moved.y.abs() {
-                if moved.x < px(0.) { Leg::Left } else { Leg::Right }
+                if moved.x < px(0.) {
+                    Leg::Left
+                } else {
+                    Leg::Right
+                }
             } else if moved.y < px(0.) {
                 Leg::Up
             } else {
@@ -299,9 +308,10 @@ pub(crate) fn trail_path(trail: &[Point<Pixels>], current: Point<Pixels>) -> Opt
 }
 
 impl Explorer {
-    /// Whether the mouse gesture setting is on.
-    fn mouse_gestures_on(cx: &mut App) -> bool {
-        SettingsStore::global(cx).read(cx).settings.mouse_gestures
+    /// Whether a press here can use mouse gestures.
+    fn mouse_gestures_on(cx: &mut App, on_item: bool) -> bool {
+        let settings = &SettingsStore::global(cx).read(cx).settings;
+        settings.mouse_gestures && (!on_item || settings.mouse_gestures_anywhere)
     }
 
     /// The folder a Down gesture opens: the selected one, if there is one. The selection is left
@@ -317,24 +327,32 @@ impl Explorer {
             .map(|entry| model.path.join(&*entry.name))
     }
 
-    /// A right press on empty list space. `false` means the ordinary immediate-menu path should
-    /// run (the setting is off).
+    /// A right press on empty list space or, with anywhere gestures on, an item. `false` means the
+    /// ordinary menu or right-drag path should run.
     pub(super) fn begin_right_gesture(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
+        on_item: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !Self::mouse_gestures_on(cx) {
+        if !Self::mouse_gestures_on(cx, on_item) {
             return false;
         }
         if cx.has_active_drag() || cx.has_global::<super::RightDrag>() {
             return true;
         }
         // The selection stays while the press may be a gesture: Down opens the selected folder.
-        // A press that turns out to be a click clears it on release, as it always did.
+        // A blank press that turns out to be a click clears it on release, as it always did.
         window.focus(&self.list_focus, cx);
-        self.right_gesture = Some(RightGesture::new(event.position, event.modifiers.shift));
+        self.right_gesture = Some(RightGesture {
+            on_item,
+            ..RightGesture::new(event.position, event.modifiers.shift)
+        });
+        if on_item && !self.search.mode {
+            // Keep the ordinary item click responsive; a gesture or cancellation releases this.
+            self.make_early_menu(event.modifiers.shift, cx);
+        }
         // The list is focusable. Without this GPUI hands focus back to the list after the release,
         // and the menu opened on release would never see Esc or the arrow keys.
         window.prevent_default();
@@ -342,11 +360,16 @@ impl Explorer {
         true
     }
 
-    /// Drops a gesture without navigating or opening a menu.
-    pub(crate) fn cancel_right_gesture(&mut self, cx: &mut Context<Self>) {
-        if self.right_gesture.take().is_some() {
-            cx.notify();
+    /// Drops a gesture without navigating or opening a menu. Returns whether there was one.
+    pub(crate) fn cancel_right_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(gesture) = self.right_gesture.take() else {
+            return false;
+        };
+        if gesture.on_item {
+            self.cancel_early_menu();
         }
+        cx.notify();
+        true
     }
 
     /// The gesture's verdict and the folder Down would open, for tests.
@@ -359,14 +382,13 @@ impl Explorer {
     }
 
     fn right_gesture_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Right) {
+            self.cancel_right_gesture(cx);
+            return;
+        }
         let Some(gesture) = self.right_gesture.as_mut() else {
             return;
         };
-        if event.pressed_button != Some(MouseButton::Right) {
-            self.right_gesture = None;
-            cx.notify();
-            return;
-        }
         gesture.observe(event.position, cx.drag_threshold());
         cx.notify();
     }
@@ -381,10 +403,17 @@ impl Explorer {
             return;
         };
         if event.button != MouseButton::Right || press_guard::is_cancel(event) {
+            if gesture.on_item {
+                self.cancel_early_menu();
+            }
             cx.notify();
             return;
         }
         gesture.observe(event.position, cx.drag_threshold());
+        if gesture.engaged && gesture.on_item {
+            // A drag attempt, valid or not, never opens the item's prefetched menu.
+            self.cancel_early_menu();
+        }
 
         // A release outside the window still completes the gesture: a downward drag runs out of
         // window long before the pointer is released, and cancelling it there would make Down
@@ -412,14 +441,18 @@ impl Explorer {
             return;
         }
 
-        // A press that never left the click threshold is the ordinary folder menu, now on
-        // release. One that was dragged and came back has no action and no menu: it was a gesture
-        // attempt, not a click.
+        // A press that never left the click threshold is the ordinary menu. An item keeps its
+        // selection and uses the release position; blank space clears it and opens where pressed.
+        // One that was dragged and came back has no action and no menu: it was a gesture attempt.
         if !gesture.engaged {
-            if !self.search.mode {
-                self.selection.clear();
+            if gesture.on_item {
+                self.open_context_menu(event.position, window, cx);
+            } else {
+                if !self.search.mode {
+                    self.selection.clear();
+                }
+                self.open_context_menu_with(gesture.start, gesture.extended, window, cx);
             }
-            self.open_context_menu_with(gesture.start, gesture.extended, window, cx);
             window.prevent_default();
         }
         cx.notify();
@@ -465,7 +498,8 @@ impl Explorer {
                 });
 
                 // The trail is in window coordinates, which is what `paint_path` draws in.
-                if engaged && trail.len() > 1
+                if engaged
+                    && trail.len() > 1
                     && let Some(path) = trail_path(&trail, current)
                 {
                     window.paint_path(path, theme::signal());

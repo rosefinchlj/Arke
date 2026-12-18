@@ -51,6 +51,11 @@ impl Explorer {
             }
             self.cursor = Some(ix);
         }
+        // Anywhere gestures replace the item's right-button drag, but a click still opens its menu
+        // on release. The selection above is shared by both paths.
+        if self.begin_right_gesture(event, window, true, cx) {
+            return;
+        }
         // The menu opens on release (`right_press_released`), so the press can still become a
         // right-button drag. It is made now, so what it reads from Windows is under way (#278).
         self.note_right_press(event.position, cx);
@@ -73,7 +78,7 @@ impl Explorer {
         self.press.hover_pick = None;
         // With mouse gestures on, a press on empty space may become one; the folder menu then
         // opens on release instead.
-        if self.begin_right_gesture(event, window, cx) {
+        if self.begin_right_gesture(event, window, false, cx) {
             return;
         }
         if !self.search.mode {
@@ -202,7 +207,7 @@ impl Explorer {
 
     /// A right press on items: makes their menu now, reading the Windows menu while the button
     /// is down, to show on release (`open_context_menu`). Replaces one made before.
-    pub(super) fn make_early_menu(&mut self, shift: bool, cx: &mut Context<Self>) {
+    pub(in crate::explorer) fn make_early_menu(&mut self, shift: bool, cx: &mut Context<Self>) {
         if let Some(early) = self.context_menu.early.take() {
             self.drop_early_menu(early);
         }

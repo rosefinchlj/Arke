@@ -219,6 +219,7 @@ fn every_page_is_searched(cx: &mut TestAppContext) {
                 "settings.nav_scope",
                 "settings.swipe_nav",
                 "settings.mouse_gestures",
+                "settings.mouse_gestures_anywhere",
                 "settings.preview",
                 "settings.default_view",
                 "settings.sort_by",

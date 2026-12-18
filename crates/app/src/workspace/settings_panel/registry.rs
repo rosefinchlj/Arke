@@ -794,6 +794,15 @@ pub(super) static ROWS: &[Row] = &[
     .words(&["mouse", "right", "gesture", "back", "forward"])
     .holds(on_off!(mouse_gestures)),
     Row::new(
+        (P::Browsing, G::Clicking, 76),
+        "mouse-gestures-anywhere",
+        "settings.mouse_gestures_anywhere",
+        files::mouse_gestures_anywhere,
+    )
+    .sub()
+    .words(&["mouse", "right", "gesture", "anywhere", "items", "drag"])
+    .holds(on_off!(mouse_gestures_anywhere)),
+    Row::new(
         (P::Browsing, G::Clicking, 80),
         "preview",
         "settings.preview",

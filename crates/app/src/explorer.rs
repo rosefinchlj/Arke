@@ -902,7 +902,7 @@ pub(crate) struct Explorer {
     pub(crate) pending_drop: Option<PendingDrop>,
     /// Right button down on an item, not yet a drag (see `explorer/dnd.rs`).
     pub(crate) right_press: Option<dnd::RightPress>,
-    /// Right button down on empty list space, which may be a mouse gesture
+    /// Right button down on empty list space or, with anywhere gestures on, an item
     /// (`explorer/mouse_gestures.rs`). Separate from `right_press` on purpose: this never starts
     /// a file drag.
     right_gesture: Option<mouse_gestures::RightGesture>,

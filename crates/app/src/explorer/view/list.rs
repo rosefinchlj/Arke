@@ -411,6 +411,7 @@ impl Explorer {
                 cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
                     if !cx.has_global::<super::super::RightDrag>() {
                         this.right_press_released(event.position, window, cx);
+                        this.right_gesture_up(event, window, cx);
                     }
                 }),
             )

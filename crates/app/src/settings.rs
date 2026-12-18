@@ -1002,8 +1002,11 @@ pub(crate) struct Settings {
     /// A two-finger swipe left or right on a precision touchpad goes back or forward (#70).
     pub(crate) swipe_nav: bool,
     /// Right-button mouse gestures on empty list space: left/right go through history, up opens
-    /// the parent folder and down refreshes (`explorer/mouse_gestures.rs`).
+    /// the parent folder and down opens the selected folder (`explorer/mouse_gestures.rs`).
     pub(crate) mouse_gestures: bool,
+    /// With `mouse_gestures`, gestures also start on files and folders instead of right-dragging
+    /// them. A right click without dragging still opens the item's menu.
+    pub(crate) mouse_gestures_anywhere: bool,
     /// Same-drive Recycle Bin moves done directly instead of through the Windows
     /// engine (`platform/src/windows/fast_recycle.rs`).
     pub(crate) fast_recycle: bool,
@@ -1260,6 +1263,7 @@ impl Default for Settings {
             nav_scope: NavScope::AcrossTabs,
             swipe_nav: true,
             mouse_gestures: false,
+            mouse_gestures_anywhere: false,
             fast_recycle: true,
             fast_copy: true,
             language: Language::default(),
@@ -2971,6 +2975,7 @@ mod tests {
         s.remember(Path::new(r"C:\c"));
         s.remember(Path::new(r"C:\b"));
         s.density = Density::Compact;
+        s.mouse_gestures_anywhere = true;
         save(&path, &s).unwrap();
         assert_eq!(load(&path), Some(s.clone()));
         assert_eq!(
@@ -2996,8 +3001,8 @@ mod tests {
             "taking over Explorer is opt-in, never on by default"
         );
         assert!(
-            !old.mouse_gestures,
-            "mouse gestures are opt-in and never turn on by themselves"
+            !old.mouse_gestures && !old.mouse_gestures_anywhere,
+            "mouse gestures, including on items, are opt-in and never turn on by themselves"
         );
         // `--restore-explorer` flips only that switch in the file.
         std::fs::write(
