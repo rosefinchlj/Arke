@@ -427,6 +427,7 @@ impl Explorer {
         menu.at = crate::popup::to_screen(window, menu.position);
         menu.watch = crate::popup::close_with_window(window, cx, Self::close_menu);
         self.context_menu.open = Some(menu);
+        self.start_opening_menu_popups(cx);
         // Icons of the apps added in Settings come in after the menu is shown.
         self.request_added_app_icons(cx);
         cx.notify();

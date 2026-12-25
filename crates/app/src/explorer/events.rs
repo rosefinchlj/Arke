@@ -780,6 +780,7 @@ impl Explorer {
 
     /// Returns whether the history recorded a step (a new folder, not back, forward or refresh).
     fn commit_navigation(&mut self, pending: PendingNav, path: &Path, sorted_by: SortSpec) -> bool {
+        self.item_motion.trigger_nav(pending.kind);
         self.failed = None;
         let previous = self.model.as_ref().map(|m| m.path.clone());
         // A page over the pane (Home) is what is left, not the folder under it.

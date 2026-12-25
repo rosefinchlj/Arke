@@ -56,6 +56,7 @@ mod follow_rename;
 mod idle;
 mod integration_api;
 mod item_decoration;
+mod item_motion;
 mod keyboard_reach;
 mod known_folder_icons;
 mod layout_entry;
@@ -67,8 +68,10 @@ mod live_preview_save;
 #[cfg(windows)]
 mod live_recycle;
 mod made_undo;
+mod menu_closing;
 mod menu_content;
 mod menu_customize;
+mod menu_highlight;
 mod menu_parts;
 mod motion;
 mod mouse_gestures;

@@ -18,7 +18,6 @@ use gpui::{
     anchored, deferred, div, img, prelude::*, px, svg,
 };
 
-use super::super::told_highlight;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::shell::KnownFolder;
@@ -94,7 +93,7 @@ pub(in crate::explorer) fn row_wash(
             d.group_hover(group.clone(), |s| s.bg(theme::wash()))
         })
         .when_some(drop_ok, |d, drop_ok| {
-            told_highlight(d, group.clone(), drop_ok)
+            super::super::item_motion::drop_highlight(d, drop_ok, ix)
         })
 }
 
@@ -178,6 +177,7 @@ pub(super) fn name_cell(
 ) -> AnyElement {
     match rename {
         Some((input, problem)) => {
+            let fx_key = input.entity_id();
             let rename_box = div()
                 .debug_selector(|| "rename-box".to_owned())
                 // Tab and Shift+Tab here go to the next and previous item (`explorer/ops.rs`).
@@ -226,6 +226,7 @@ pub(super) fn name_cell(
                     d.child(crate::a11y::end_label_scope())
                 })
                 .children(problem.map(rename_balloon));
+            let rename_box = super::super::item_motion::rename_fade_box(rename_box, fx_key);
             match place {
                 RenamePlace::Row | RenamePlace::Caption => rename_box.into_any_element(),
                 // The tile's layout keeps the one line's height; the box over it grows down.

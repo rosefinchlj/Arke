@@ -194,6 +194,7 @@ impl Explorer {
         let row = self.tree_row(ix);
         let name = Arc::clone(&entry.name);
         let chevron = entry.is_dir_like().then(|| {
+            let (angle, turning) = self.tree_chevron_angle(&name, row.expanded);
             div()
                 .id(ElementId::NamedInteger(
                     "tree-chevron".into(),
@@ -225,14 +226,9 @@ impl Explorer {
                         } else {
                             theme::text_subtle()
                         })
-                        .with_transformation(gpui::Transformation::rotate(gpui::radians(
-                            if row.expanded {
-                                std::f32::consts::FRAC_PI_2
-                            } else {
-                                0.
-                            },
-                        ))),
+                        .with_transformation(gpui::Transformation::rotate(gpui::radians(angle))),
                 )
+                .children(turning.then(super::item_motion::frame_ticker))
         });
         div()
             .flex()

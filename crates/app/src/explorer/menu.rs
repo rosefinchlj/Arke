@@ -46,8 +46,10 @@ use crate::shell::{Access, ShellMenuEntry};
 mod access;
 mod archive;
 mod build;
+mod closing;
 mod commands;
 mod drop_parts;
+mod highlight;
 mod keys;
 mod lazy;
 mod new_types;
@@ -732,6 +734,8 @@ pub(crate) struct ContextMenu {
     popup_failed: bool,
     /// Closes the menu when its window stops being the active one, or moves.
     watch: Vec<gpui::Subscription>,
+    /// Row feedback: fading washes and rows dropping in as the menu fills (`highlight.rs`).
+    highlight: highlight::Highlight,
     pub(crate) entries: Vec<MenuEntry>,
     /// Open submenus: the parent row index at each level.
     open: Vec<usize>,
@@ -853,6 +857,8 @@ pub(crate) struct Menus {
     pub(crate) early: Option<EarlyMenu>,
     /// A dismissed context menu fading out (drawn inert, see `motion::Leaving`).
     pub(crate) closing: Option<crate::motion::Leaving<ContextMenu>>,
+    /// Submenus closed while the menu stayed open, fading out in their own windows.
+    closing_submenus: Vec<closing::ClosingSubmenu>,
 }
 
 /// A menu made on a right press, before it shows on release: what comes back for it meanwhile
@@ -896,6 +902,7 @@ impl ContextMenu {
             opening: false,
             popup_failed: false,
             watch: Vec::new(),
+            highlight: highlight::Highlight::default(),
             entries,
             open: Vec::new(),
             highlighted: None,

@@ -536,6 +536,7 @@ impl Explorer {
         let Some(entries) = self.view() else {
             return Vec::new();
         };
+        self.note_row_motion();
         let cursor = self.cursor;
         // Skip the cursor ring when the only selected item is the cursor, to avoid doubling the
         // selection background.
@@ -554,6 +555,7 @@ impl Explorer {
         let columns = self.columns_active();
         // The List view's rows are the name alone.
         let cells = !columns && !self.flow_active();
+        let motion = self.item_motion.clone();
         let rows = range
             .filter_map(|ix| entries.get(ix).map(|entry| (ix, entry)))
             .enumerate()
@@ -602,7 +604,14 @@ impl Explorer {
                     .when(columns, |d| d.children(Self::column_row_tail(entry)))
                     .when(cells, |d| d.children(self.detail_cells(entry)))
                     .children(ime_anchor)
-                    .into_any_element()
+                    .when_some(motion.row_fade(&entry.name), gpui::Styled::opacity)
+                    .map(|d| {
+                        super::super::item_motion::wrap_item(
+                            &motion,
+                            Arc::clone(&entry.name),
+                            d.into_any_element(),
+                        )
+                    })
             })
             .collect();
         if let Some(bench) = self.bench.as_mut() {
@@ -899,6 +908,7 @@ impl Explorer {
         let Some(entries) = self.view() else {
             return Vec::new();
         };
+        self.note_tile_motion();
         let start = rows.first().map_or(0, |r| r.start).min(entries.len());
         let end = rows
             .last()
@@ -917,6 +927,7 @@ impl Explorer {
             .as_ref()
             .map(|r| (Arc::clone(&r.name), (r.input.clone(), r.problem)));
         let (left, gap) = (self.measured.grid_left, self.measured.grid_gap);
+        let motion = self.item_motion.clone();
         rows.iter()
             .map(|row| {
                 let tiles: Vec<AnyElement> = (row.start..row.end.min(entries.len()))
@@ -978,7 +989,14 @@ impl Explorer {
                             .children(check)
                             .children(corner)
                             .children(ime_anchor)
-                            .into_any_element()
+                            .when_some(motion.row_fade(&entry.name), gpui::Styled::opacity)
+                            .map(|d| {
+                                super::super::item_motion::wrap_item(
+                                    &motion,
+                                    Arc::clone(&entry.name),
+                                    d.into_any_element(),
+                                )
+                            })
                     })
                     .collect();
                 div()
@@ -1029,6 +1047,7 @@ impl Explorer {
             ),
         )
         .track_scroll(&self.scroll)
+        .with_decoration(super::super::item_motion::ghost_layer(&self.item_motion))
         // A sideways swipe is back or forward (#70), not a scroll down the list.
         .map(sideways_is_not_down)
         .pt(theme::s_4())
@@ -1039,7 +1058,9 @@ impl Explorer {
     /// Details list (also the last column of the column view); when grouped, headers and items are
     /// laid out together.
     fn details_list(&mut self, len: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.display_len(len) + tail_items(self.row_height());
+        self.note_tree_motion();
+        let items =
+            self.display_len(len) + self.tree_motion_extra_slots() + tail_items(self.row_height());
         self.measured.laid_items = items;
         let list = uniform_list(
             "files",
@@ -1049,12 +1070,18 @@ impl Explorer {
                     if let Some(groups) = this.groups() {
                         return this.render_grouped_rows(&groups, range, focused, cx);
                     }
+                    if let Some(animated) =
+                        this.render_tree_motion_rows(range.clone(), focused, window, cx)
+                    {
+                        return animated;
+                    }
                     let tips = this.column_name_tips(range.clone(), window);
                     this.render_rows(range, focused, tips, cx)
                 },
             ),
         )
         .track_scroll(&self.scroll)
+        .with_decoration(super::super::item_motion::ghost_layer(&self.item_motion))
         // A sideways swipe is back or forward (#70), not a scroll down the list.
         .map(sideways_is_not_down)
         // Rows start a little in from the sidebar, so a marquee started beside it starts in

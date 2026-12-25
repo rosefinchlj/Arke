@@ -139,6 +139,10 @@ pub(crate) struct WindowsWindowInner {
     /// Arke: the part of this popup that takes the mouse, in client pixels; elsewhere it goes to
     /// the window below (see `set_popup_hit_area`). `None`: all of it.
     pub(crate) hit_area: Cell<Option<RECT>>,
+    /// Arke: scales and fades this popup's content as one DirectComposition layer about a point of
+    /// its client area (physical pixels) while it opens, `(scale, x, y, opacity)`; `None` at rest
+    /// (see `set_popup_scale`).
+    pub(crate) popup_scale: Cell<Option<(f32, f32, f32, f32)>>,
 }
 
 impl WindowsWindowState {
@@ -347,6 +351,7 @@ impl WindowsWindowInner {
             popup: context.popup,
             mouse_passthrough: Cell::new(false),
             hit_area: Cell::new(None),
+            popup_scale: Cell::new(None),
         }))
     }
 
@@ -1275,15 +1280,17 @@ impl PlatformWindow for WindowsWindow {
             self.state.frames.wake();
             return;
         }
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(
-                scene,
-                self.state.background_appearance.get(),
-                top_border_height,
-            )
-            .log_err();
+        {
+            let mut renderer = self.state.renderer.borrow_mut();
+            renderer.set_content_scale(self.popup_scale.get());
+            renderer
+                .draw(
+                    scene,
+                    self.state.background_appearance.get(),
+                    top_border_height,
+                )
+                .log_err();
+        }
         // Arke: a window that presented gets one more tick, which serves anything GPUI deferred
         // meanwhile (a request that came in during a synchronous draw) before it goes idle.
         self.state.frames.wake();
@@ -2056,6 +2063,17 @@ pub fn set_popup_hit_area(hwnd: isize, area: Option<(i32, i32, i32, i32)>) {
             right,
             bottom,
         }));
+    }
+}
+
+/// Arke: scales and fades popup `hwnd`'s rendered content as one DirectComposition layer about a
+/// point of its client area (physical pixels): `Some((scale, x, y, opacity))` while it opens,
+/// `None` at rest. Its top border and other windows are left alone.
+pub fn set_popup_scale(hwnd: isize, scale: Option<(f32, f32, f32, f32)>) {
+    if let Some(window) = window_from_hwnd(HWND(hwnd as _))
+        && window.popup
+    {
+        window.popup_scale.set(scale);
     }
 }
 

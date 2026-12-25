@@ -613,6 +613,15 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   The faces are now held, and a face from another file is drawn with itself.
 - `src/directx_renderer.rs`, `src/util.rs`: the tests import the standard `test` attribute, which
   `gpui::test` hid, so the crate's tests build (`cargo test -p gpui-pre-windows --lib`).
+- `src/directx_renderer.rs` `DirectComposition::content_scale`, `content_effect`,
+  `set_content_scale`, `DirectXRenderer::set_content_scale` and `apply_content_scale`;
+  `src/window.rs` `popup_scale` and `set_popup_scale`; `src/gpui_windows.rs` export: scales and
+  fades a popup window's rendered content as one DirectComposition layer about a point of its
+  client area (physical pixels) while it opens, in a single commit (`IDCompositionEffectGroup`
+  opacity + `IDCompositionScaleTransform`). Arke's menus grow out of the point they were asked at
+  while fading in (`crates/ui/src/motion.rs` `OVERLAY_SCALE_FROM`), like Winc's single-snapshot
+  menu entrance rather than fading each child element separately. The top border visual is left
+  alone, and only `WindowKind::AnchoredPopup` windows are scaled.
 
 ## accesskit_windows 0.34.0
 

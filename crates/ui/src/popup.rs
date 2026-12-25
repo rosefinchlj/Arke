@@ -21,6 +21,7 @@
 //! filled in later show up in the popup, which then fits itself to them. A popup closes itself
 //! once its content is gone.
 
+mod entrance;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -55,6 +56,11 @@ const DROP_GAP: f32 = 4.;
 /// Widest a popup window starts, so its panel lays out at its natural width before the window is
 /// fitted to it.
 const START_W: f32 = 640.;
+
+/// Extra transparent height (logical px) reserved under a popup's first placement so shell
+/// extension parts and icons arriving while it opens can be drawn without moving the window
+/// (which would shake the entrance and shift the DirectComposition scale origin).
+const GROW_RESERVE: f32 = 260.;
 
 /// A rectangle in physical screen pixels (right and bottom exclusive).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -276,6 +282,9 @@ pub struct PopupState {
     placed: Cell<Option<ScreenRect>>,
     /// The window's place (the panel and the room for its shadow).
     frame: Cell<Option<ScreenRect>>,
+    /// The window's real place on the screen, including any room reserved below the panel for
+    /// late-arriving menu parts. Fixed after the first placement while the new rows fit in it.
+    shown_frame: Cell<Option<ScreenRect>>,
     left: Cell<bool>,
     /// Whether it opened upward, away from where it was asked to open: set when it is first
     /// placed and kept, so a menu that grows later doesn't change its mind ([`Self::opened_up`]).
@@ -290,6 +299,8 @@ pub struct PopupState {
     /// Under Wayland, where the compositor places it (`popup/wayland.rs`); `None` elsewhere.
     #[cfg(target_os = "linux")]
     wayland: Option<wayland::Placement>,
+    /// The popup's opening animation: when it was asked for, and how far it has played.
+    entrance: entrance::Entrance,
 }
 
 /// Where a moved popup goes (physical screen pixels): its top-left corner at `at`, or, where it
@@ -460,6 +471,7 @@ impl PopupState {
 
     /// After the panel was laid out at `bounds` in its window: moves the window where it goes.
     fn drawn(&self, bounds: Bounds<Pixels>, window: &Window, cx: &mut App) {
+        self.entrance.on_drawn(self, bounds, window);
         self.panel.set(Some(bounds));
         #[cfg(target_os = "linux")]
         if let Some(wayland) = &self.wayland {
@@ -475,22 +487,54 @@ impl PopupState {
         if self.placed.get() == Some(panel) && self.left.get() == left {
             return;
         }
-        let scale = self.monitor.get().scale;
+        let monitor = self.monitor.get();
+        let scale = monitor.scale;
         // The panel's resting place in its window, not `bounds.origin`: a panel that slides in is
         // first drawn off that place, and a window fitted to that first frame would leave the
         // panel short of its target once the slide ends (a dropdown a few pixels too low).
-        let frame = ScreenRect {
+        let tight = ScreenRect {
             left: panel.left - phys(SHADOW_X, scale),
             top: panel.top - phys(SHADOW_TOP, scale),
             right: panel.right + phys(SHADOW_X, scale),
             bottom: panel.bottom + phys(SHADOW_BOTTOM, scale),
         };
+        // Reserve transparent room below the panel on first placement. Shell extension parts and
+        // icons often arrive during the 150 ms entrance (folder and background menus especially),
+        // and a second `SetWindowPos` mid-animation makes the menu jump and its scale origin shift.
+        // The extra area doesn't take the mouse (see `set_hit_area` below).
+        let reserve = phys(GROW_RESERVE, scale);
+        let with_reserve =
+            if tight.bottom + reserve <= monitor.work.bottom + phys(SHADOW_BOTTOM, scale) {
+                ScreenRect {
+                    bottom: tight.bottom + reserve,
+                    ..tight
+                }
+            } else {
+                tight
+            };
+        let shown = match self.shown_frame.get() {
+            Some(shown)
+                if tight.left >= shown.left
+                    && tight.top >= shown.top
+                    && tight.right <= shown.right
+                    && tight.bottom <= shown.bottom =>
+            {
+                // New rows fit inside the already-shown window: don't move or resize it.
+                None
+            }
+            _ => Some(with_reserve),
+        };
+        let frame = shown.unwrap_or_else(|| self.shown_frame.get().unwrap_or(with_reserve));
         self.placed.set(Some(panel));
         self.frame.set(Some(frame));
+        if shown.is_some() {
+            self.shown_frame.set(Some(frame));
+        }
         self.left.set(left);
         if let Some(hwnd) = hwnd_of(window) {
-            // Only the panel takes the mouse: a press on the room around it for the shadow
-            // reaches what is below, as beside a File Explorer menu (#600).
+            // Only the panel takes the mouse: a press on the room around it for the shadow (or
+            // the room reserved for late rows) reaches what is below, as beside File Explorer
+            // menus (#600).
             let area = ScreenRect {
                 left: panel.left - frame.left,
                 top: panel.top - frame.top,
@@ -501,12 +545,16 @@ impl PopupState {
             // An opaque X11 popup, whose room around the panel would show black.
             #[cfg(target_os = "linux")]
             crate::os_popup::cut_to_panel(hwnd, area, phys(f32::from(crate::theme::r_12()), scale));
-            // Not now: the window answers the move at once, and GPUI is drawing it.
-            cx.foreground_executor()
-                .spawn(async move { crate::os_popup::move_popup(hwnd, frame) })
-                .detach();
+            if let Some(frame) = shown {
+                // Not now: the window answers the move at once, and GPUI is drawing it.
+                cx.foreground_executor()
+                    .spawn(async move { crate::os_popup::move_popup(hwnd, frame) })
+                    .detach();
+            }
         }
-        self.group.refresh(cx);
+        if shown.is_some() {
+            self.group.refresh(cx);
+        }
     }
 
     /// Whether `position` (in its window) is on the panel.
@@ -664,6 +712,7 @@ pub fn open(
         panel: Cell::new(None),
         placed: Cell::new(None),
         frame: Cell::new(None),
+        shown_frame: Cell::new(None),
         left: Cell::new(false),
         opened_up: Cell::new(None),
         window: Cell::new(None),
@@ -672,6 +721,7 @@ pub fn open(
         passing: Cell::new(None),
         #[cfg(target_os = "linux")]
         wayland,
+        entrance: entrance::Entrance::new(),
     });
     // Made hidden over the monitor's work area, where it gets that monitor's scale, and large
     // enough for the panel's natural size; its first frame fits and places it, and shows it.
@@ -980,6 +1030,7 @@ impl Render for PopupView {
             window.remove_window();
             return div().into_any_element();
         };
+        let entrance = self.state.entrance.look(&self.state, window);
         let measured = Rc::clone(&self.state);
         // A press on the shadow around the panel is outside the menu, on what is below it: the
         // menu closes and the window the popup belongs to takes the press and its release, so a
@@ -1027,8 +1078,9 @@ impl Render for PopupView {
             .child(
                 div()
                     .absolute()
-                    .left(px(SHADOW_X))
-                    .top(px(SHADOW_TOP))
+                    .left(px(SHADOW_X + entrance.dx))
+                    .top(px(SHADOW_TOP + entrance.dy))
+                    .opacity(entrance.fade)
                     // Where the panel was laid out; the window is fitted to it. (A canvas
                     // stretched over it measured twice its height.)
                     .on_children_prepainted(move |bounds, window, cx| {

@@ -293,6 +293,7 @@ impl Explorer {
         self.release_shell_menu();
         // A drop whose menu closed without an answer is cancelled.
         self.pending_drop = None;
+        self.forget_closing_submenus();
         if let Some(mut menu) = self.context_menu.open.take() {
             menu.hover_task = None;
             menu.watch.clear();

@@ -1548,6 +1548,7 @@ fn into_style(s: StyleRefinement) -> StyleRefinement {
 
 /// The highlight another element draws for a place with [`Look::Told`] (a list row's wash, under
 /// the row's content), following the drag over the place through the place's `group`.
+#[expect(dead_code, reason = "row washes use item_motion::drop_highlight now")]
 pub(crate) fn told_highlight<E: InteractiveElement>(
     d: E,
     group: SharedString,

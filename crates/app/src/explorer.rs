@@ -50,6 +50,7 @@ mod frame;
 mod get_access;
 pub(crate) mod groups;
 mod icons;
+mod item_motion;
 mod late_files;
 mod layout;
 mod list_ime;
@@ -94,7 +95,7 @@ pub(crate) use dnd::{
     Added, DragPreview, DraggedFiles, DraggingOutside, DropPlace, Edges, FileDrag, Look,
     PendingDragOut, PendingDrop, RecycledDrag, RightDrag, ScrollAxis, ShelfDrag, TakesDrops,
     clear_drop_hover, decide_other, edge_scroller, end_list_drag, favorite_leaves_at, hovered_at,
-    list_drag_ended, new_drop_folder, report_nothing, stop_drag, told_highlight,
+    list_drag_ended, new_drop_folder, report_nothing, stop_drag,
 };
 #[cfg(test)]
 pub(crate) use dnd::{ListDragStart, decide_for_test, drop_for_test, drop_hover_for_test};
@@ -1067,6 +1068,8 @@ pub(crate) struct Explorer {
     pub(crate) icons: icons::IconZoom,
     /// The photo wall: its layout, the pictures' headers and its timeline (`photos.rs`).
     photos: photos::PhotoWall,
+    /// Row/tile lifecycle animations (`item_motion.rs`): arrivals, departures and slides.
+    item_motion: item_motion::ItemMotion,
     /// The List view: its geometry as last laid out and its column width (`flow.rs`).
     list_flow: flow::FlowState,
     /// The view options flyout (`viewopts.rs` keeps it).
@@ -1478,6 +1481,7 @@ impl Explorer {
             },
             icons: icons::IconZoom::at(defaults.2),
             photos: photos::PhotoWall::default(),
+            item_motion: item_motion::ItemMotion::default(),
             list_flow: flow::FlowState::default(),
             view_options: viewopts::ViewOptions::new(),
             sort_options: sortopts::SortOptions::new(),

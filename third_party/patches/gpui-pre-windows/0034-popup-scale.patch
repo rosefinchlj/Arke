@@ -1,0 +1,210 @@
+Arke: scale and fade a popup window's rendered content as one DirectComposition layer about a point of its client area while it opens. `DirectComposition` gets a content scale transform and an effect group for whole-layer opacity (`src/directx_renderer.rs`), committed together when they change; `src/window.rs` keeps the look a caller set with `set_popup_scale`, and `src/gpui_windows.rs` exports it. Menus grow out of the point they were asked at (`crates/ui/src/motion.rs` `OVERLAY_SCALE_FROM`), like Winc's single-snapshot menu entrance; the top border visual is left alone.
+
+diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
+index 59b038517004d9e1a22fdfc72ee49cd933b9502f..6f8fb0db6e0548752096eeaa9fe8e3d54d764850 100644
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -61,6 +61,14 @@ pub(crate) struct DirectXRenderer {
+     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
+     /// meaning we lost all the allocated gpu textures and scene resources.
+     skip_draws: bool,
++
++    /// Arke: scales and fades the window's rendered content as one DirectComposition layer about
++    /// a point of its client area (physical pixels) while a popup opens, `(scale, x, y, opacity)`;
++    /// `None` at rest (see `set_popup_scale`).
++    content_scale: Option<(f32, f32, f32, f32)>,
++    /// Arke: the content look last given to DirectComposition, so a frame that doesn't change it
++    /// doesn't commit again; `None` after DirectComposition is made anew.
++    applied_content_scale: Option<(f32, f32, f32, f32)>,
+ }
+ 
+ /// Direct3D objects
+@@ -135,6 +143,12 @@ struct DirectComposition {
+     // zed#63821: the scene and the top border visual hang off a root visual.
+     root_visual: IDCompositionVisual,
+     comp_visual: IDCompositionVisual,
++    /// Arke: scales the scene about a point of the window while a popup opens (see
++    /// `set_content_scale`); it doesn't affect the top border visual.
++    content_scale: IDCompositionScaleTransform,
++    /// Arke: fades the same scene visual as one layer (Winc-style snapshot blend), committed
++    /// together with `content_scale` so scale and opacity always land on the same frame.
++    content_effect: IDCompositionEffectGroup,
+     /// zed#63821: carries the window's top border while the window is inactive.
+     /// `None` anywhere DWM draws that border itself, which is everywhere but
+     /// Windows 10.
+@@ -278,6 +292,8 @@ impl DirectXRenderer {
+             height: 1,
+             pending_size: None,
+             skip_draws: false,
++            content_scale: None,
++            applied_content_scale: None,
+         })
+     }
+ 
+@@ -435,6 +451,7 @@ impl DirectXRenderer {
+         self.globals = globals;
+         self.pipelines = pipelines;
+         self.direct_composition = direct_composition;
++        self.applied_content_scale = None;
+         self.skip_draws = true;
+         Ok(())
+     }
+@@ -454,9 +471,30 @@ impl DirectXRenderer {
+         self.render(scene, background_appearance)?;
+         // zed#63821
+         self.draw_top_border(top_border_height).log_err();
++        self.apply_content_scale().log_err();
+         self.present()
+     }
+ 
++    /// Arke: scales and fades the window's rendered content as one DirectComposition layer about
++    /// a point of its client area (physical pixels): `Some((scale, x, y, opacity))` while a popup
++    /// opens, `None` at rest.
++    pub(crate) fn set_content_scale(&mut self, scale: Option<(f32, f32, f32, f32)>) {
++        self.content_scale = scale;
++    }
++
++    /// Arke: gives the pending content look to DirectComposition when it changed since the last
++    /// frame (a fresh DirectComposition takes it again).
++    fn apply_content_scale(&mut self) -> Result<()> {
++        if self.content_scale == self.applied_content_scale {
++            return Ok(());
++        }
++        if let Some(composition) = self.direct_composition.as_ref() {
++            composition.set_content_scale(self.content_scale)?;
++        }
++        self.applied_content_scale = self.content_scale;
++        Ok(())
++    }
++
+     // zed#63821: Windows 10 top border, `set_top_border_visible` and `draw_top_border`.
+     /// Show or hide the inactive top border. See
+     /// [`WindowsWindowInner::top_border_height`].
+@@ -1567,6 +1605,17 @@ impl DirectComposition {
+         let root_visual = unsafe { comp_device.CreateVisual() }?;
+         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+         unsafe { root_visual.AddVisual(&comp_visual, false, None) }?;
++        // Arke: the scene's scale transform and effect group (whole-layer opacity), at rest
++        // until a popup opens.
++        let content_scale = unsafe { comp_device.CreateScaleTransform() }?;
++        let content_effect = unsafe { comp_device.CreateEffectGroup() }?;
++        unsafe {
++            content_scale.SetScaleX2(1.0)?;
++            content_scale.SetScaleY2(1.0)?;
++            comp_visual.SetTransform(&content_scale)?;
++            content_effect.SetOpacity2(1.0)?;
++            comp_visual.SetEffect(&content_effect)?;
++        }
+ 
+         let border = is_windows_10()
+             .then(|| TopBorderVisual::new(&comp_device, devices))
+@@ -1581,10 +1630,28 @@ impl DirectComposition {
+             comp_target,
+             root_visual,
+             comp_visual,
++            content_scale,
++            content_effect,
+             border,
+         })
+     }
+ 
++    /// Arke: scale and fade the window's whole content layer about `(x, y)`, a point of its client
++    /// area in physical pixels, in one DirectComposition commit; `None` returns it to rest. The
++    /// top border visual doesn't move.
++    fn set_content_scale(&self, look: Option<(f32, f32, f32, f32)>) -> Result<()> {
++        let (scale, x, y, opacity) = look.unwrap_or((1.0, 0.0, 0.0, 1.0));
++        unsafe {
++            self.content_scale.SetCenterX2(x)?;
++            self.content_scale.SetCenterY2(y)?;
++            self.content_scale.SetScaleX2(scale)?;
++            self.content_scale.SetScaleY2(scale)?;
++            self.content_effect.SetOpacity2(opacity)?;
++            self.comp_device.Commit()?;
++        }
++        Ok(())
++    }
++
+     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1, width: u32) -> Result<()> {
+         unsafe {
+             self.comp_visual.SetContent(swap_chain)?;
+diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
+index ebeeeedffc5b0c2045b3e7fbbe52059a4ae0225c..8e66c6c5981b4dfba174c5dd8e200f1f9df611a2 100644
+--- a/src/gpui_windows.rs
++++ b/src/gpui_windows.rs
+@@ -56,7 +56,7 @@ pub use virtual_drop::{
+     take_dropped_data_object,
+ };
+ // Arke: menus in popup windows (see `WindowKind::AnchoredPopup` in `window.rs`).
+-pub use window::{set_popup_hit_area, set_popup_mouse_passthrough};
++pub use window::{set_popup_hit_area, set_popup_mouse_passthrough, set_popup_scale};
+ // Arke: Windows' modal drag loop runs inside event dispatch (see `begin_modal_drag`).
+ pub use window::{ModalDragGuard, begin_modal_drag};
+ // Arke: for a task that handles messages itself while it waits.
+diff --git a/src/window.rs b/src/window.rs
+index 6971699e550fc503a4f568f12d88c80e99ecd2de..e3acfa454f5c0482ccf42e6c6db50460293f1e60 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -139,6 +139,10 @@ pub(crate) struct WindowsWindowInner {
+     /// Arke: the part of this popup that takes the mouse, in client pixels; elsewhere it goes to
+     /// the window below (see `set_popup_hit_area`). `None`: all of it.
+     pub(crate) hit_area: Cell<Option<RECT>>,
++    /// Arke: scales and fades this popup's content as one DirectComposition layer about a point of
++    /// its client area (physical pixels) while it opens, `(scale, x, y, opacity)`; `None` at rest
++    /// (see `set_popup_scale`).
++    pub(crate) popup_scale: Cell<Option<(f32, f32, f32, f32)>>,
+ }
+ 
+ impl WindowsWindowState {
+@@ -347,6 +351,7 @@ impl WindowsWindowInner {
+             popup: context.popup,
+             mouse_passthrough: Cell::new(false),
+             hit_area: Cell::new(None),
++            popup_scale: Cell::new(None),
+         }))
+     }
+ 
+@@ -1275,15 +1280,17 @@ impl PlatformWindow for WindowsWindow {
+             self.state.frames.wake();
+             return;
+         }
+-        self.state
+-            .renderer
+-            .borrow_mut()
+-            .draw(
+-                scene,
+-                self.state.background_appearance.get(),
+-                top_border_height,
+-            )
+-            .log_err();
++        {
++            let mut renderer = self.state.renderer.borrow_mut();
++            renderer.set_content_scale(self.popup_scale.get());
++            renderer
++                .draw(
++                    scene,
++                    self.state.background_appearance.get(),
++                    top_border_height,
++                )
++                .log_err();
++        }
+         // Arke: a window that presented gets one more tick, which serves anything GPUI deferred
+         // meanwhile (a request that came in during a synchronous draw) before it goes idle.
+         self.state.frames.wake();
+@@ -2059,6 +2066,17 @@ pub fn set_popup_hit_area(hwnd: isize, area: Option<(i32, i32, i32, i32)>) {
+     }
+ }
+ 
++/// Arke: scales and fades popup `hwnd`'s rendered content as one DirectComposition layer about a
++/// point of its client area (physical pixels): `Some((scale, x, y, opacity))` while it opens,
++/// `None` at rest. Its top border and other windows are left alone.
++pub fn set_popup_scale(hwnd: isize, scale: Option<(f32, f32, f32, f32)>) {
++    if let Some(window) = window_from_hwnd(HWND(hwnd as _))
++        && window.popup
++    {
++        window.popup_scale.set(scale);
++    }
++}
++
+ thread_local! {
+     /// Arke: an OLE drag started from inside GPUI's event dispatch is running on this thread.
+     static IN_MODAL_DRAG: Cell<bool> = const { Cell::new(false) };

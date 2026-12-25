@@ -61,6 +61,14 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Arke: scales and fades the window's rendered content as one DirectComposition layer about
+    /// a point of its client area (physical pixels) while a popup opens, `(scale, x, y, opacity)`;
+    /// `None` at rest (see `set_popup_scale`).
+    content_scale: Option<(f32, f32, f32, f32)>,
+    /// Arke: the content look last given to DirectComposition, so a frame that doesn't change it
+    /// doesn't commit again; `None` after DirectComposition is made anew.
+    applied_content_scale: Option<(f32, f32, f32, f32)>,
 }
 
 /// Direct3D objects
@@ -135,6 +143,12 @@ struct DirectComposition {
     // zed#63821: the scene and the top border visual hang off a root visual.
     root_visual: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
+    /// Arke: scales the scene about a point of the window while a popup opens (see
+    /// `set_content_scale`); it doesn't affect the top border visual.
+    content_scale: IDCompositionScaleTransform,
+    /// Arke: fades the same scene visual as one layer (Winc-style snapshot blend), committed
+    /// together with `content_scale` so scale and opacity always land on the same frame.
+    content_effect: IDCompositionEffectGroup,
     /// zed#63821: carries the window's top border while the window is inactive.
     /// `None` anywhere DWM draws that border itself, which is everywhere but
     /// Windows 10.
@@ -278,6 +292,8 @@ impl DirectXRenderer {
             height: 1,
             pending_size: None,
             skip_draws: false,
+            content_scale: None,
+            applied_content_scale: None,
         })
     }
 
@@ -435,6 +451,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.applied_content_scale = None;
         self.skip_draws = true;
         Ok(())
     }
@@ -454,7 +471,28 @@ impl DirectXRenderer {
         self.render(scene, background_appearance)?;
         // zed#63821
         self.draw_top_border(top_border_height).log_err();
+        self.apply_content_scale().log_err();
         self.present()
+    }
+
+    /// Arke: scales and fades the window's rendered content as one DirectComposition layer about
+    /// a point of its client area (physical pixels): `Some((scale, x, y, opacity))` while a popup
+    /// opens, `None` at rest.
+    pub(crate) fn set_content_scale(&mut self, scale: Option<(f32, f32, f32, f32)>) {
+        self.content_scale = scale;
+    }
+
+    /// Arke: gives the pending content look to DirectComposition when it changed since the last
+    /// frame (a fresh DirectComposition takes it again).
+    fn apply_content_scale(&mut self) -> Result<()> {
+        if self.content_scale == self.applied_content_scale {
+            return Ok(());
+        }
+        if let Some(composition) = self.direct_composition.as_ref() {
+            composition.set_content_scale(self.content_scale)?;
+        }
+        self.applied_content_scale = self.content_scale;
+        Ok(())
     }
 
     // zed#63821: Windows 10 top border, `set_top_border_visible` and `draw_top_border`.
@@ -1567,6 +1605,17 @@ impl DirectComposition {
         let root_visual = unsafe { comp_device.CreateVisual() }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
         unsafe { root_visual.AddVisual(&comp_visual, false, None) }?;
+        // Arke: the scene's scale transform and effect group (whole-layer opacity), at rest
+        // until a popup opens.
+        let content_scale = unsafe { comp_device.CreateScaleTransform() }?;
+        let content_effect = unsafe { comp_device.CreateEffectGroup() }?;
+        unsafe {
+            content_scale.SetScaleX2(1.0)?;
+            content_scale.SetScaleY2(1.0)?;
+            comp_visual.SetTransform(&content_scale)?;
+            content_effect.SetOpacity2(1.0)?;
+            comp_visual.SetEffect(&content_effect)?;
+        }
 
         let border = is_windows_10()
             .then(|| TopBorderVisual::new(&comp_device, devices))
@@ -1581,8 +1630,26 @@ impl DirectComposition {
             comp_target,
             root_visual,
             comp_visual,
+            content_scale,
+            content_effect,
             border,
         })
+    }
+
+    /// Arke: scale and fade the window's whole content layer about `(x, y)`, a point of its client
+    /// area in physical pixels, in one DirectComposition commit; `None` returns it to rest. The
+    /// top border visual doesn't move.
+    fn set_content_scale(&self, look: Option<(f32, f32, f32, f32)>) -> Result<()> {
+        let (scale, x, y, opacity) = look.unwrap_or((1.0, 0.0, 0.0, 1.0));
+        unsafe {
+            self.content_scale.SetCenterX2(x)?;
+            self.content_scale.SetCenterY2(y)?;
+            self.content_scale.SetScaleX2(scale)?;
+            self.content_scale.SetScaleY2(scale)?;
+            self.content_effect.SetOpacity2(opacity)?;
+            self.comp_device.Commit()?;
+        }
+        Ok(())
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1, width: u32) -> Result<()> {

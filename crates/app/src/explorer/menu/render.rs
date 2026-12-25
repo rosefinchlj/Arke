@@ -156,7 +156,7 @@ impl Explorer {
             .enumerate()
             .take_while(|(level, popup)| *level <= open.len() && popup.path[..] == open[..*level])
             .count();
-        menu.popups.truncate(still);
+        super::closing::truncate_popups(menu, &mut self.context_menu.closing_submenus, still, cx);
         if menu.popups.len() > menu.open.len() || menu.opening || menu.popup_failed {
             return;
         }
@@ -168,10 +168,17 @@ impl Explorer {
 
     /// Opens the missing levels' windows, outer first: a submenu is placed beside its row in the
     /// window of the level before it.
-    fn open_menu_popups(this: &WeakEntity<Self>, cx: &mut App) {
+    pub(super) fn open_menu_popups(this: &WeakEntity<Self>, cx: &mut App) {
         while let Ok(Some((serial, path, owner, anchor, group))) =
             this.update(cx, |this, _| this.next_menu_popup())
         {
+            // Reopened while fading: its window comes back instead of a second one being opened.
+            if this
+                .update(cx, |this, _| this.revive_closing_submenu(&path))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let content: crate::popup::Content = {
                 let (this, path) = (this.clone(), path.clone());
                 Rc::new(move |max_h, window, cx| {
@@ -290,17 +297,13 @@ impl Explorer {
             .collect::<Vec<_>>()
             .join(".");
         if let Some(menu) = self.context_menu.open.as_ref().filter(shows) {
-            // Fades in; replays when switching submenus.
-            let panel = Self::render_menu_panel(menu, level, &pinned, max_h, cx);
+            // The popup's own window plays the entrance (grows out of its anchor while fading in).
             return Some(
-                panel
-                    .with_animation(
-                        ElementId::Name(format!("menu-{serial}-{id}").into()),
-                        crate::motion::menu_enter(),
-                        crate::motion::fade_in,
-                    )
-                    .into_any_element(),
+                Self::render_menu_panel(menu, level, &pinned, max_h, cx).into_any_element(),
             );
+        }
+        if let Some(ghost) = self.render_closing_submenu(serial, path, &pinned, max_h, window, cx) {
+            return Some(ghost);
         }
         let ghost = self
             .context_menu
@@ -321,7 +324,7 @@ impl Explorer {
 
     /// One menu level: frame and rows. Row and frame bounds are recorded in `geometry` after paint
     /// for submenu alignment.
-    fn render_menu_panel(
+    pub(super) fn render_menu_panel(
         menu: &ContextMenu,
         level: usize,
         pinned: &[String],
@@ -329,6 +332,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let entries = menu.level(level);
+        menu.highlight.sync_rows(level, entries);
         // "More options" showing its one-time line: it doesn't come back.
         if level == 1
             && menu.pin_hint
@@ -447,6 +451,7 @@ impl Explorer {
                     .id(("menu-action", ix))
                     .debug_selector(move || format!("menu-action-{command:?}"))
                     .a11y_menu_item(item.label.clone(), enabled, false, lit == Some(ix))
+                    .relative()
                     .flex_1()
                     .py(theme::s_6())
                     .flex()
@@ -458,7 +463,8 @@ impl Explorer {
                     .when(enabled, |d| {
                         d.cursor_pointer()
                             .text_color(theme::text_muted())
-                            .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
+                            .hover(|s| s.text_color(theme::text()))
+                            .active(|s| s.bg(super::highlight::pressed_wash()))
                             .on_click(crate::popup::listener_in(
                                 menu.owner,
                                 cx,
@@ -473,14 +479,18 @@ impl Explorer {
                     })
                     .when(!enabled, |d| d.text_color(theme::text_disabled()))
                     // The keyboard's highlight, as on a row.
-                    .when(lit == Some(ix), |d| {
-                        d.bg(theme::wash_strong()).text_color(theme::text())
-                    })
+                    .when(lit == Some(ix), |d| d.text_color(theme::text()))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.menu_action_hover(level, ix, enabled && *hovered, cx);
                         if *hovered {
                             this.hover_row(level, ix, false, cx);
                         }
                     }))
+                    .child(super::highlight::row_wash(
+                        &menu.highlight,
+                        super::highlight::action_key(level, ix),
+                        lit == Some(ix) && enabled,
+                    ))
                     // The icon in a box of its size, which the key is placed against. Every
                     // icon button has one (`decorate`).
                     .children(item.glyph.map(|glyph| {
@@ -684,6 +694,7 @@ impl Explorer {
                 .into_any_element();
         };
         let key = level * LEVEL_STRIDE + ix;
+        let reveal = menu.highlight.row_reveal(level, entry);
         let geometry = Rc::clone(&menu.geometry);
         let popups = menu.group.clone();
         let mark = marks.then(|| row_mark(icon, glyph, checked));
@@ -730,6 +741,15 @@ impl Explorer {
             .items_center()
             .gap(theme::s_8())
             .rounded(theme::r_8())
+            .when_some(reveal, |d, t| {
+                d.opacity(t)
+                    .top(px(super::highlight::reveal_offset(t)))
+            })
+            .child(super::highlight::row_wash(
+                &menu.highlight,
+                super::highlight::row_key(level, ix),
+                highlighted && enabled,
+            ))
             .when(submenu, |d| {
                 d.child(
                     canvas(
@@ -753,8 +773,7 @@ impl Explorer {
             .when(danger, |d| d.text_color(theme::danger()))
             .when(enabled, |d| {
                 d.cursor_pointer()
-                    .when(highlighted, |d| d.bg(theme::wash_strong()))
-                    .hover(|s| s.bg(theme::wash()))
+                    .active(|s| s.bg(super::highlight::pressed_wash()))
                     .on_click(crate::popup::listener_in(
                         menu.owner,
                         cx,
@@ -769,6 +788,7 @@ impl Explorer {
                     ))
             })
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.menu_row_hover(level, ix, enabled && *hovered, cx);
                 if *hovered
                     && this.pointer_has_moved(crate::popup::to_screen(window, window.mouse_position()))
                 {
