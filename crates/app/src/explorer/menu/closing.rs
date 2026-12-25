@@ -161,7 +161,7 @@ impl Explorer {
             .find(|closing| closing.path == path)?;
         crate::popup::pass_mouse_through(window);
         let ghost = ghost_menu(open_menu, closing.entries.clone(), cx);
-        let panel = Self::render_menu_panel(&ghost, 1, pinned, max_h, cx);
+        let panel = Self::render_menu_panel(&ghost, 1, pinned, max_h, window, cx);
         let id = path
             .iter()
             .map(ToString::to_string)
@@ -189,6 +189,7 @@ fn ghost_menu(
         Vec::new(),
         cx.focus_handle(),
         menu.targets.clone(),
+        None,
     );
     ghost.entries = vec![MenuEntry::Submenu {
         label: SharedString::default(),

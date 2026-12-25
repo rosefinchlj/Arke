@@ -171,6 +171,14 @@ fn entrance_origin(state: &PopupState, panel: ScreenRect) -> Option<(f32, f32)> 
             };
             (x as f32, y as f32)
         }
+        Anchor::Above { control } => {
+            let y = if panel.bottom >= control.bottom {
+                control.bottom
+            } else {
+                control.top
+            };
+            (control.left as f32, y as f32)
+        }
         Anchor::Beside { parent, row, .. } => {
             let parent = parent.upgrade()?;
             let frame = parent.frame.get()?;
@@ -210,7 +218,7 @@ fn frame_of(panel: ScreenRect, scale: f32) -> ScreenRect {
 /// submenu's parent level.
 fn travel(state: &PopupState) -> (f32, f32) {
     match state.anchor {
-        Anchor::At(..) | Anchor::Below { .. } => {
+        Anchor::At(..) | Anchor::Below { .. } | Anchor::Above { .. } => {
             let up = state.opened_up().unwrap_or(false);
             (0., if up { OVERLAY_SLIDE } else { -OVERLAY_SLIDE })
         }
@@ -248,6 +256,7 @@ mod tests {
             placed: Cell::new(None),
             frame: Cell::new(None),
             shown_frame: Cell::new(None),
+            moves: Cell::new(0),
             left: Cell::new(false),
             opened_up: Cell::new(None),
             entrance: Entrance {

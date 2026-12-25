@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The dragged tab drawn beside the pointer once it leaves the window, where GPUI's own drag image
 //! stops: the tab, and what letting go there does ("Open in a new window", "Move to this window").
 //! It is a popup window of its own (`popup.rs`) that the mouse passes through, drawn a little right
@@ -6,7 +10,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use arke_core::filetype::FileKind;
 use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement as _, Pixels, Point, SharedString, Styled,
     Window, div,
@@ -14,6 +17,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::Workspace;
+use super::sidebar::{Root, folder_or_root};
 use crate::theme::{self, UiFont as _};
 
 /// The dragged tab beside the pointer, while it is outside the window.
@@ -94,6 +98,7 @@ impl Workspace {
             return;
         }
         let title = self.dragged_tab_title(from, cx);
+        let root = self.dragged_tab_root(from, cx);
         let ghost = TabGhost {
             popup: Rc::default(),
             hint: Rc::new(RefCell::new(hint)),
@@ -106,7 +111,11 @@ impl Workspace {
                     return None;
                 }
                 crate::popup::pass_mouse_through(window);
-                Some(ghost_chip(title.clone(), hint.borrow().clone()))
+                Some(ghost_chip(
+                    title.clone(),
+                    root.as_ref(),
+                    hint.borrow().clone(),
+                ))
             })
         };
         SHOWN.with(|s| s.set(true));
@@ -184,11 +193,21 @@ impl Workspace {
             .join(" | ")
             .into()
     }
+
+    /// The drive or server a tab's active side is on, if it is on one.
+    fn dragged_tab_root(&self, ix: usize, cx: &App) -> Option<Root> {
+        let view = self.tabs.get(ix)?.view();
+        if self.page_title(view.entity_id()).is_some() {
+            return None;
+        }
+        let places = &self.active_view().read(cx).places;
+        Root::of(view.read(cx).display_path()?, places)
+    }
 }
 
-/// The dragged tab as drawn beside the pointer: like the drag image inside the window, with what
-/// letting go there does under it.
-fn ghost_chip(title: SharedString, hint: SharedString) -> AnyElement {
+/// The dragged tab as drawn beside the pointer: like the drag image inside the window (`root`: the
+/// drive or server it is on), with what letting go there does under it.
+fn ghost_chip(title: SharedString, root: Option<&Root>, hint: SharedString) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -206,7 +225,7 @@ fn ghost_chip(title: SharedString, hint: SharedString) -> AnyElement {
                 .gap(theme::s_8())
                 .text_size(theme::fs_14())
                 .text_color(theme::text())
-                .child(crate::explorer::kind_icon(FileKind::Folder, theme::icon()))
+                .child(folder_or_root(root))
                 .child(title),
         )
         .child(

@@ -795,7 +795,6 @@ impl Explorer {
         &mut self,
         range: Range<usize>,
         focused: bool,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
         if !self.tree_active() || self.groups().is_some() || range.is_empty() {
@@ -806,7 +805,7 @@ impl Explorer {
         let row_h = self.row_height();
         let item_h = self.item_motion.tree.item_h(f32::from(row_h));
         let (slots, live_count) = plan_slots(&range, entries.len(), &block, item_h);
-        let rendered_live = self.render_live_runs(&slots, live_count, focused, window, cx)?;
+        let rendered_live = self.render_live_runs(&slots, live_count, focused, cx)?;
 
         let (start, count) = (block.start, block.count);
         let mut live_iter = rendered_live.into_iter();
@@ -847,7 +846,6 @@ impl Explorer {
         slots: &[PlannedSlot],
         live_count: usize,
         focused: bool,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
         let mut rendered_live: Vec<AnyElement> = Vec::with_capacity(live_count);
@@ -857,22 +855,19 @@ impl Explorer {
                 (PlannedSlot::Live(v), Some(r)) if r.end == *v => r.end += 1,
                 (PlannedSlot::Live(v), _) => {
                     if let Some(r) = run.take() {
-                        let tips = self.column_name_tips(r.clone(), window);
-                        rendered_live.extend(self.render_rows(r, focused, tips, cx));
+                        rendered_live.extend(self.render_rows(r, focused, cx));
                     }
                     run = Some(*v..*v + 1);
                 }
                 (_, _) => {
                     if let Some(r) = run.take() {
-                        let tips = self.column_name_tips(r.clone(), window);
-                        rendered_live.extend(self.render_rows(r, focused, tips, cx));
+                        rendered_live.extend(self.render_rows(r, focused, cx));
                     }
                 }
             }
         }
         if let Some(r) = run {
-            let tips = self.column_name_tips(r.clone(), window);
-            rendered_live.extend(self.render_rows(r, focused, tips, cx));
+            rendered_live.extend(self.render_rows(r, focused, cx));
         }
         (rendered_live.len() == live_count).then_some(rendered_live)
     }

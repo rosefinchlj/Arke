@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The sizes and CRC-32s a RAR states for its files, read from its headers.
 //!
 //! Nothing is decompressed here. What Windows' decoders make of a RAR is held against these:
@@ -20,6 +24,9 @@ pub(super) struct Sums {
     /// Size and CRC-32 of every file. Files are told by these alone: names come out of tar.exe
     /// changed, and a damaged file matches none of them.
     known: HashSet<(u64, u32)>,
+    /// The sizes in `known`: tells a file of a size no file has (cut short or grown) from one with
+    /// only the content different.
+    sizes: HashSet<u64>,
     /// Files in the archive.
     pub(super) files: usize,
     /// Links in the archive, which are never extracted.
@@ -32,6 +39,11 @@ impl Sums {
         self.known.contains(&(size, crc))
     }
 
+    /// Whether the archive has a file of this size, whatever its CRC-32.
+    pub(super) fn has_size(&self, size: u64) -> bool {
+        self.sizes.contains(&size)
+    }
+
     fn add(&mut self, entry: Entry) -> Option<()> {
         match entry {
             Entry::Folder | Entry::Part => {}
@@ -40,6 +52,7 @@ impl Sums {
                 // Nothing to check in an empty file.
                 let crc = crc.or_else(|| (size == 0).then_some(0))?;
                 self.known.insert((size, crc));
+                self.sizes.insert(size);
                 self.files += 1;
             }
         }
@@ -71,6 +84,43 @@ pub(super) fn read<P: AsRef<Path>>(volumes: &[P]) -> Option<Sums> {
         more = parse(BufReader::new(file), len, &mut sums).ok()??;
     }
     (!more).then_some(sums)
+}
+
+/// Whether the RAR at `path` (the first volume of a set) is solid: each file is decoded on from the
+/// ones before it, so passing over one costs as much as reading it.
+pub(super) fn is_solid(path: &Path) -> bool {
+    /// More than the main header takes, which comes first.
+    const HEAD: u64 = 64;
+    let mut head = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(HEAD).read_to_end(&mut head));
+    read.is_ok() && solid(&head).unwrap_or(false)
+}
+
+/// What the main header at the start of a RAR says; `None` when there is none.
+fn solid(head: &[u8]) -> Option<bool> {
+    const MAIN5: u64 = 1;
+    const SOLID5: u64 = 0x04;
+    const MAIN4: u8 = 0x73;
+    const SOLID4: u16 = 0x0008;
+
+    if let Some(header) = head.strip_prefix(&RAR5) {
+        let mut fields = Fields(header);
+        let _crc = fields.u32()?;
+        let _size = fields.number()?;
+        let kind = fields.number()?;
+        let flags = fields.number()?;
+        // The sizes of what may follow the header's own fields.
+        for present in [1, 2] {
+            if flags & present != 0 {
+                fields.number()?;
+            }
+        }
+        return Some(kind == MAIN5 && fields.number()? & SOLID5 != 0);
+    }
+    let mut fields = Fields(head.strip_prefix(&RAR4)?);
+    let _crc = fields.u16()?;
+    let kind = fields.u8()?;
+    Some(kind == MAIN4 && fields.u16()? & SOLID4 != 0)
 }
 
 /// Adds one volume's to `sums`, and says whether another follows it.
@@ -546,6 +596,20 @@ mod tests {
         fields.extend(attributes.to_le_bytes());
         fields.push(b'n');
         block4(0x74, 0x8000 | flags, &fields, data)
+    }
+
+    #[test]
+    fn the_main_header_says_whether_it_is_solid() {
+        for (flags, want) in [(0, false), (1, false), (4, true), (5, true)] {
+            let five = [RAR5.to_vec(), build::block(1, 0, &[flags], &[], &[])].concat();
+            assert_eq!(solid(&five), Some(want), "RAR5 {flags}");
+        }
+        for (flags, want) in [(0, false), (8, true), (9, true)] {
+            let four = [RAR4.to_vec(), block4(0x73, flags, &[0; 6], &[])].concat();
+            assert_eq!(solid(&four), Some(want), "RAR4 {flags}");
+        }
+        assert_eq!(solid(b"PK\x03\x04"), None);
+        assert_eq!(solid(&RAR5), None);
     }
 
     #[test]

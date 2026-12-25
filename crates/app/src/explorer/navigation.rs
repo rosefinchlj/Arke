@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Where a tab is: going to a folder (or a page), pinned tabs, discs and retries after a
 //! failure, back and forward through history, up, refresh and reload.
 
@@ -7,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arke_core::{History, ListOptions, Location, NavKind, NavPage, Selection};
-use gpui::{Context, ScrollStrategy, SharedString, Window};
+use gpui::{App, Context, ScrollStrategy, SharedString, Window};
 
+use super::search_select::Fresh;
 use super::{
     AppEvent, ErrorAction, Explorer, ExplorerEvent, GoBack, GoForward, GoUp, HISTORY_MENU_MAX,
     PageClosed, PendingNav, Refresh, ToggleExtensions, ToggleHidden, same_folder, spawn_thread,
@@ -22,9 +27,38 @@ const LOADING_DELAY: Duration = Duration::from_millis(150);
 /// in a new tab anyway.
 const LOCKED_PROBE_WAIT: Duration = Duration::from_millis(500);
 
+/// A pane that wants the list of places (the sidebar's drives and folders).
+pub(crate) struct PlacesTarget {
+    shell: Arc<dyn crate::shell::Shell>,
+    tx: flume::Sender<AppEvent>,
+}
+
+/// Reads the places once, on a thread of its own, and gives the same list to every pane in
+/// `targets`: a drive coming or going used to be read again by each pane of each tab of each
+/// window, each asking every drive for its volume, space and cloud root.
+pub(crate) fn reload_places_of(targets: Vec<PlacesTarget>) {
+    let Some(first) = targets.first() else {
+        return;
+    };
+    let shell = Arc::clone(&first.shell);
+    spawn_thread("places", move || {
+        let places = shell.load_places();
+        for target in targets {
+            let _ = target.tx.send(AppEvent::Places(places.clone()));
+        }
+    });
+}
+
 impl Explorer {
-    /// Path to show right now: the target while navigating, so feedback is immediate.
+    /// Path to show right now: the target while navigating, so feedback is immediate. `None` while
+    /// the pane lists the shelf, which is in no folder.
     pub(crate) fn display_path(&self) -> Option<&Path> {
+        self.kept_path().filter(|_| !self.shows_shelf())
+    }
+
+    /// The folder the pane is on, or would be without the shelf's list over it: what its tab is
+    /// kept by (the session, a closed tab, a tab moved to another window).
+    pub(crate) fn kept_path(&self) -> Option<&Path> {
         self.pending
             .as_ref()
             .map(|p| p.path.as_path())
@@ -32,8 +66,23 @@ impl Explorer {
             .or_else(|| self.failed.as_ref().map(|f| f.path.as_path()))
     }
 
+    /// This pane shows where the folder shortcut `shortcut` leads, having gone through it.
+    pub(crate) fn reached_through(&self, shortcut: &Path) -> bool {
+        let Some(here) = self.display_path() else {
+            return false;
+        };
+        self.shortcut_origins
+            .iter()
+            .any(|(from, to)| same_folder(from, shortcut) && same_folder(to, here))
+    }
+
+    /// The folder listed, which is where a paste, a new folder or a drop goes. `None` while the
+    /// pane lists the shelf.
     pub(crate) fn current_path(&self) -> Option<&Path> {
-        self.model.as_ref().map(|m| m.path.as_path())
+        self.model
+            .as_ref()
+            .filter(|_| !self.shows_shelf())
+            .map(|m| m.path.as_path())
     }
 
     /// Relists if this folder is shown (after another pane changed it on a server).
@@ -43,10 +92,21 @@ impl Explorer {
         }
     }
 
-    /// The folder shown is on an SFTP or WebDAV server.
-    pub(crate) fn on_remote(&self) -> bool {
-        self.display_path()
-            .is_some_and(arke_core::remote::is_remote)
+    /// The folder shown isn't one on this PC's file system: it is on a server or a phone, or in
+    /// an archive.
+    pub(crate) fn off_disk(&self) -> bool {
+        self.display_path().is_some_and(arke_core::site::off_disk)
+    }
+
+    /// Whether `path` is in an archive that can't be changed: says why on the pane then. For what
+    /// would otherwise ask or start something first.
+    pub(super) fn refused_in_archive(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.fixed_archive(path) else {
+            return false;
+        };
+        self.error = Some(reason.to_string());
+        cx.notify();
+        true
     }
 
     /// Tab title: the folder's ([`Self::folder_title`]), or "Search results in …" while search
@@ -59,14 +119,35 @@ impl Explorer {
     }
 
     /// The folder's name for its tab: the folder name (`C:\` for drive roots, the share name for
-    /// `\server\share`), or the name given to a mapped drive or network place.
+    /// `\server\share`), the name given to a mapped drive or network place, or a known folder's
+    /// own name wherever it was moved to (#1820). The shelf's list is named after the shelf.
     pub(crate) fn folder_title(&self) -> SharedString {
+        if self.shows_shelf() {
+            return t!("shelf.title").into_owned().into();
+        }
         match self.display_path() {
-            Some(p) => crate::place_names::shown_name(&self.display.place_names, p)
+            Some(p) => self
+                .place_name(p)
                 .unwrap_or_else(|| tab_title_for(p))
                 .into(),
             None => "Arke".into(),
         }
+    }
+
+    /// The name a place has of its own: one given to a mapped drive or network place, or a
+    /// known folder's (Desktop, Downloads...), where the user keeps it, or the name its
+    /// `desktop.ini` gives it, as the list showed it. Every place that names a folder (tab,
+    /// window title, path bar, columns) asks here (#1820, #2125).
+    pub(crate) fn place_name(&self, path: &Path) -> Option<String> {
+        crate::place_names::shown_name(&self.display.place_names, path)
+            .or_else(|| self.known.name_of(path).map(str::to_owned))
+            .or_else(|| self.localized.of(path).map(str::to_owned))
+    }
+
+    /// What a folder is called: [`Self::place_name`], else as [`crate::place_names::folder_name`].
+    pub(crate) fn path_label(&self, path: &Path) -> String {
+        self.place_name(path)
+            .unwrap_or_else(|| crate::place_names::folder_name(path))
     }
 
     /// Sends a navigation request and returns immediately. The switch happens when the first result
@@ -93,9 +174,15 @@ impl Explorer {
         select: Vec<Arc<str>>,
         cx: &mut Context<Self>,
     ) {
-        // Remote URLs in one spelling (`Path::join` adds backslashes), so history and the
-        // sidebar compare them right.
-        let path = arke_core::remote::canonical(path);
+        // Remote URLs and places in archives in one spelling (`Path::join` adds backslashes), so
+        // history and the sidebar compare them right.
+        let path = arke_core::site::canonical(path);
+        // A saved search (`*.search-ms`) has no folder to list: the shell runs it, whatever opened
+        // it (a row, the path bar, a favorite).
+        if kind != NavKind::Refresh && arke_core::path::is_saved_search(&path) {
+            self.open_file_elsewhere(path, cx);
+            return;
+        }
         // A pinned tab keeps its folder (QTTabBar's locked tabs): somewhere else opens beside it.
         if kind != NavKind::Refresh && self.locked_elsewhere(&path) {
             cx.emit(ExplorerEvent::LockedNav { path, select });
@@ -104,12 +191,14 @@ impl Explorer {
         self.go_to(path, kind, select, cx);
     }
 
-    /// The pane keeps its folder and `path` is another one.
+    /// The pane keeps its folder and `path` is another one, or it lists the shelf, which every
+    /// folder is outside of.
     pub(super) fn locked_elsewhere(&self, path: &Path) -> bool {
-        self.keeps_folder()
-            && self
-                .display_path()
-                .is_some_and(|here| !same_folder(here, path))
+        self.shows_shelf()
+            || (self.keeps_folder()
+                && self
+                    .display_path()
+                    .is_some_and(|here| !same_folder(here, path)))
     }
 
     /// The pane is pinned and has a folder to keep. One whose folder can't be shown (renamed,
@@ -128,25 +217,33 @@ impl Explorer {
         select: Vec<Arc<str>>,
         cx: &mut Context<Self>,
     ) {
-        let path = arke_core::remote::canonical(path);
-        if arke_core::remote::is_remote(&path) || path.file_name().is_none() {
+        let path = arke_core::site::canonical(path);
+        if arke_core::site::off_disk(&path) || path.file_name().is_none() {
             cx.emit(ExplorerEvent::LockedNav { path, select });
             return;
         }
         let fs = Arc::clone(&self.services.fs);
+        let shell = Arc::clone(&self.services.shell);
         let probe = path.clone();
         let (tx, rx) = flume::bounded(1);
         spawn_thread("locked-nav-probe", move || {
             let (stat_tx, stat_rx) = flume::bounded(1);
             spawn_thread("locked-nav-stat", move || {
-                let _ = stat_tx.send(fs.stat(&probe).is_ok_and(|e| !e.is_dir_like()));
+                // Written with a separator at its end, an archive is a folder to the new tab.
+                let is_file = !arke_core::path::ends_with_separator(&probe)
+                    && fs.stat(&probe).is_ok_and(|e| !e.is_dir_like());
+                // An archive Arke goes into is a folder to open a tab on.
+                let folder = super::enter::as_folder(&probe)
+                    .filter(|_| is_file && super::enter::opens_here(&*shell, &probe));
+                let _ = stat_tx.send((is_file, folder));
             });
-            let _ = tx.send(stat_rx.recv_timeout(LOCKED_PROBE_WAIT).unwrap_or(false));
+            let _ = tx.send(stat_rx.recv_timeout(LOCKED_PROBE_WAIT).unwrap_or_default());
         });
         cx.spawn(async move |this, cx| {
-            let is_file = rx.recv_async().await.unwrap_or(false);
-            let _ = this.update(cx, |this, cx| {
-                this.finish_locked_nav(path, select, is_file, cx);
+            let (is_file, folder) = rx.recv_async().await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| match folder {
+                Some(path) => cx.emit(ExplorerEvent::LockedNav { path, select }),
+                None => this.finish_locked_nav(path, select, is_file, cx),
             });
         })
         .detach();
@@ -189,11 +286,11 @@ impl Explorer {
         kind: NavKind,
         cx: &mut Context<Self>,
     ) {
-        let path = arke_core::remote::canonical(path);
+        let path = arke_core::site::canonical(path);
         self.go_to(path, kind, Vec::new(), cx);
     }
 
-    fn go_to(
+    pub(super) fn go_to(
         &mut self,
         path: PathBuf,
         kind: NavKind,
@@ -216,6 +313,11 @@ impl Explorer {
         );
         self.retry_token += 1;
         if kind != NavKind::Refresh {
+            // The folder this pane couldn't open yet, tried again (Retry, or its server is back):
+            // the search waiting for it stays, and so does one across the PC, whatever is under it.
+            let keeps_search = (self.search.kept.is_some() || self.search.global)
+                && self.model.is_none()
+                && self.display_path().is_some_and(|p| same_folder(p, &path));
             // Navigated away via the sidebar or a path bar dropdown: drop the path input.
             self.path_bar.editing = false;
             self.clear_suggestions();
@@ -226,8 +328,12 @@ impl Explorer {
             self.notice.text = None;
             self.renaming = None;
             self.awaited.forget();
-            // Filter and search belong to the old folder, and so does a folder comparison.
-            self.reset_filter(cx);
+            // Filter and search belong to the old folder, and so does a folder comparison. The
+            // shelf's list gives way too, to a move the tab can't refuse.
+            self.search.shelf = None;
+            if !keeps_search {
+                self.reset_filter(cx);
+            }
             self.compare = None;
             self.reset_collapsed_groups();
 
@@ -235,6 +341,7 @@ impl Explorer {
             self.close_quick_look(cx);
         }
         self.probe_disc(&path, cx);
+        self.watch_held_up(generation, path.clone(), cx);
         self.pending = Some(PendingNav {
             generation,
             path,
@@ -265,7 +372,7 @@ impl Explorer {
     /// soon as the answer is in (#470). Other folders cost nothing, and other drives a thread
     /// that returns after one drive-type query; the listing itself never waits for it.
     fn probe_disc(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if path.parent().is_some() || arke_core::remote::is_remote(path) {
+        if path.parent().is_some() || arke_core::site::off_disk(path) {
             return;
         }
         let shell = Arc::clone(&self.services.shell);
@@ -313,9 +420,10 @@ impl Explorer {
         };
         let shown = self.error.take();
         match action {
-            ErrorAction::Retry(path) => self.retry(path, cx),
+            ErrorAction::Retry(path) | ErrorAction::BrokenDrive(path) => self.retry(path, cx),
             ErrorAction::RetryOp(op) => self.retry_op(*op, cx),
             ErrorAction::OpenDefault(path) => self.open_file(path, cx),
+            ErrorAction::ArchivePassword(path) => self.give_password(path),
             ErrorAction::Login(path) => {
                 // Arke's own dialog (opened by Workspace) asks for credentials and reopens this tab
                 // on success. The message and button stay as they are, to be used again after a
@@ -383,8 +491,9 @@ impl Explorer {
     /// 10 min). Reopens automatically if the server is back and the user hasn't navigated away.
     /// Only probes; doesn't relist or repeat the error.
     pub(super) fn schedule_auto_retry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        // SFTP and WebDAV servers aren't probed; Retry is one click.
-        if arke_core::remote::is_remote(&path) {
+        // SFTP and WebDAV servers aren't probed, nor the server an archive is on; Retry is one
+        // click.
+        if arke_core::site::off_disk(&path) {
             return;
         }
         let Some(probe) = self.services.shell.net_probe() else {
@@ -490,6 +599,10 @@ impl Explorer {
         }
         let shell = Arc::clone(&self.services.shell);
         let read: crate::net_space::ReadSpace = Arc::new(move |root: &std::path::Path| {
+            // It has none to tell until it is connected, and the list is read again then.
+            if shell.is_drive_unconnected(root) {
+                return None;
+            }
             shell
                 .disk_spaces(std::slice::from_ref(&root.to_path_buf()))
                 .into_iter()
@@ -505,34 +618,12 @@ impl Explorer {
         });
     }
 
-    /// Asks, on a thread of its own, which of the drives that gave no free space are locked
-    /// BitLocker drives, for the lock on their icons ([`crate::locked_drives`], #623). The drive
-    /// list itself never waits for it.
-    pub(crate) fn refresh_locked_drives(&self) {
-        let roots = crate::locked_drives::candidates(&self.places);
-        if roots.is_empty() {
-            return;
+    /// Where a read of the places is delivered for this pane, see [`reload_places_of`].
+    pub(crate) fn places_target(&self) -> PlacesTarget {
+        PlacesTarget {
+            shell: Arc::clone(&self.services.shell),
+            tx: self.events_tx.clone(),
         }
-        let shell = Arc::clone(&self.services.shell);
-        let tx = self.events_tx.clone();
-        spawn_thread("locked-drives", move || {
-            let mut changed = false;
-            for root in roots {
-                let locked = shell.is_drive_locked(&root);
-                changed |= crate::locked_drives::set(&root, locked);
-            }
-            if changed {
-                let _ = tx.send(AppEvent::LockedDrivesChanged);
-            }
-        });
-    }
-
-    pub(crate) fn reload_places(&self) {
-        let shell = Arc::clone(&self.services.shell);
-        let tx = self.events_tx.clone();
-        spawn_thread("places", move || {
-            let _ = tx.send(AppEvent::Places(shell.load_places()));
-        });
     }
 
     /// State for the sidebar nav buttons: (can go back, can go forward, can refresh).
@@ -579,7 +670,7 @@ impl Explorer {
             });
         // The "path not found" of the old name no longer applies.
         self.error = None;
-        self.go_to(arke_core::remote::canonical(new), kind, select, cx);
+        self.go_to(arke_core::site::canonical(new), kind, select, cx);
     }
 
     /// The drive this pane was on is gone: opens `home` with nothing of the old folder left, no
@@ -732,6 +823,16 @@ impl Explorer {
         self.page = page;
     }
 
+    /// `page` can't be shown any more: a pane on it is on the folder under it, and no step of the
+    /// history leads to it.
+    pub(crate) fn forget_page(&mut self, page: NavPage) {
+        if self.page == Some(page) {
+            self.page = None;
+        }
+        let here = self.current_path().map(Path::to_path_buf);
+        self.history.forget(page, here.as_deref());
+    }
+
     /// The page the pane is on, as far as the history goes.
     pub(crate) const fn page(&self) -> Option<NavPage> {
         self.page
@@ -814,10 +915,13 @@ impl Explorer {
         }
     }
 
-    /// Whether Up has somewhere to go: a parent folder, or Home from a drive's root.
-    pub(super) fn can_go_up(&self) -> bool {
-        self.display_path()
-            .is_some_and(|p| arke_core::path::parent(p).is_some() || is_drive_root(p))
+    /// Whether Up has somewhere to go: a parent folder, or Home from a drive's root, unless Home
+    /// is off.
+    pub(super) fn can_go_up(&self, cx: &App) -> bool {
+        self.display_path().is_some_and(|p| {
+            arke_core::path::parent(p).is_some()
+                || (is_drive_root(p) && crate::workspace::home_on(cx))
+        })
     }
 
     /// Whether the folder shown (or opening) is a drive's root, which Up leaves for Home.
@@ -826,13 +930,24 @@ impl Explorer {
     }
 
     pub(crate) fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        // A page over the pane is what the user sees: it is refreshed too, not only the folder
+        // under it (#1881).
+        if let Some(page) = self.page {
+            cx.emit(ExplorerEvent::RefreshPage(page));
+        }
         self.folder_sizes.invalidate();
         self.refresh_asked_sizes(cx);
+        crate::media::MediaStore::reread_icons(cx);
+        if self.shows_shelf() {
+            self.list_shelf(Fresh::Changed, cx);
+            self.recheck_shelf(cx);
+            return;
+        }
         self.revisit_cloud_folder();
         self.reload(cx);
         // Once the listing lands, the list shows it was refreshed (#612).
         self.await_refresh_flash();
-        self.parent_relist();
+        self.levels_relist();
         if self.search.mode {
             // Refresh also rewalks subfolders.
             self.search.root = None;
@@ -881,6 +996,10 @@ impl Explorer {
     }
 
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
+        // The folder under the shelf's list isn't shown.
+        if self.shows_shelf() {
+            return;
+        }
         // Navigation in flight: resend it (e.g. when toggling hidden files) instead of refreshing
         // the old folder.
         if let Some((path, kind, select)) = self
@@ -932,10 +1051,11 @@ fn is_drive_root(path: &Path) -> bool {
 }
 
 /// Tab title for a path: its last component, the share name of a UNC root
-/// (`\\wsl.localhost\Ubuntu` -> `Ubuntu`), or the whole path for drive roots.
+/// (`\\wsl.localhost\Ubuntu` -> `Ubuntu`), or the whole path for drive roots. An archive's is the
+/// name of its file.
 fn tab_title_for(path: &Path) -> String {
-    if let Some(name) = path.file_name() {
-        return name.to_string_lossy().into_owned();
+    if let Some(name) = arke_core::path::leaf_name(path) {
+        return name;
     }
     if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
         && let std::path::Prefix::UNC(_, share) | std::path::Prefix::VerbatimUNC(_, share) =
@@ -962,5 +1082,8 @@ mod tab_title_tests {
         );
         assert_eq!(tab_title_for(Path::new(r"\\nas\docs\")), "docs");
         assert_eq!(tab_title_for(Path::new(r"\\nas\docs\2026")), "2026");
+        let archive = Path::new("archive://C:/docs/new!!/pack.zip!");
+        assert_eq!(tab_title_for(archive), "pack.zip");
+        assert_eq!(tab_title_for(&archive.join("photos")), "photos");
     }
 }

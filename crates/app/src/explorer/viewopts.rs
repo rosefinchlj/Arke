@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! View options flyout, opened from the chevron at the end of the view switcher (in split panes,
 //! where the switcher is hidden, from a button showing the current view). Like the Files app's
 //! layout flyout, it gathers everything about how the folder is shown:
@@ -32,7 +36,7 @@ use crate::workspace::TooltipBelowExt as _;
 
 /// Wide enough for the five layouts' names side by side.
 fn panel_w() -> gpui::Pixels {
-    crate::theme::scaled_px(320.)
+    crate::theme::width_for_text(320.)
 }
 
 /// The layouts, in the order the flyout and the view switcher show them.
@@ -336,6 +340,7 @@ impl Explorer {
                     switch.on(&settings, grouped),
                     this.clone(),
                     mark(choice),
+                    cx,
                 )),
                 _ => None,
             })
@@ -514,36 +519,68 @@ fn layout_tile(
         .child(div().max_w_full().truncate().child(label))
 }
 
+/// One of a few choices side by side, as text in a segment of a [`Segmented`] track, read as a
+/// radio button named `label`, `active` when it is the one chosen. `(claim, ring)`: the keyboard
+/// is on it. Tests find it by `selector`, its text by `selector-text`.
+///
+/// [`Segmented`]: crate::components::Segmented
+pub(super) fn text_segment(
+    (id, selector, label): (gpui::ElementId, String, std::borrow::Cow<'static, str>),
+    active: bool,
+    (claim, ring): Mark,
+    height: Pixels,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let text_id = format!("{selector}-text");
+    let label = label.into_owned();
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .a11y(gpui::Role::RadioButton, label.clone())
+        .aria_toggled(crate::a11y::toggled(active))
+        .when(
+            claim,
+            gpui::StatefulInteractiveElement::aria_active_descendant,
+        )
+        .flex_1()
+        .min_w_0()
+        .h(height)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(theme::fs_12())
+        .map(|d| crate::components::segment(d, active, theme::text_muted()))
+        .when(ring, |d| d.shadow(crate::theme::focus_ring()))
+        .child(
+            div()
+                .debug_selector(move || text_id)
+                .min_w_0()
+                .truncate()
+                .child(label),
+        )
+        .on_click(on_click)
+}
+
 /// Details: row density as three text segments (the same setting as in Settings). `marks`: where
 /// the keyboard is, as [`DENSITIES`].
 fn density_block(density: Density, marks: [Mark; 3]) -> AnyElement {
     let option = |value: Density, label: std::borrow::Cow<'static, str>| {
-        let active = value == density;
-        let (claim, ring) = DENSITIES
+        let mark = DENSITIES
             .iter()
             .position(|d| *d == value)
             .map_or((false, false), |ix| marks[ix]);
-        let label = label.into_owned();
-        div()
-            .id(("vo-density", value as usize))
-            .a11y(gpui::Role::RadioButton, label.clone())
-            .aria_toggled(crate::a11y::toggled(active))
-            .when(
-                claim,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .flex_1()
-            .min_w_0()
-            .h(segment_h())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(theme::fs_12())
-            .map(|d| crate::components::segment(d, active, theme::text_muted()))
-            .when(ring, |d| d.shadow(crate::theme::focus_ring()))
-            .child(div().truncate().child(label))
-            .on_click(move |_, _, cx| set(cx, |st| st.density = value))
+        text_segment(
+            (
+                ("vo-density", value as usize).into(),
+                format!("vo-density-{}", value as usize),
+                label,
+            ),
+            value == density,
+            mark,
+            segment_h(),
+            move |_, _, cx| set(cx, |st| st.density = value),
+        )
     };
     div()
         .flex()
@@ -573,6 +610,7 @@ fn toggle_row(
     on: bool,
     this: gpui::WeakEntity<Explorer>,
     (claim, ring): Mark,
+    cx: &App,
 ) -> AnyElement {
     let (id, label, desc, shortcut) = match switch {
         ViewSwitch::GroupRows => ("vo-group-rows", t!("settings.group_rows"), None, None),
@@ -586,7 +624,7 @@ fn toggle_row(
             "vo-show-hidden",
             t!("settings.show_hidden"),
             None,
-            Some("Ctrl+H"),
+            crate::commands::key_now("toggle_hidden", cx),
         ),
         ViewSwitch::ShowExtensions => (
             "vo-show-extensions",
